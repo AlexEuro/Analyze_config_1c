@@ -1,0 +1,62 @@
+[package]
+name = "metavision-parser"
+version = "0.2.0"
+edition = "2021"
+
+[[bin]]
+name = "metavision-parser"
+path = "src/main.rs"
+
+[features]
+default = ["analysis"]
+analysis = [
+    "dep:ide",
+    "dep:ide-db",
+    "dep:ide-diagnostics",
+    "dep:ide-host-core",
+    "dep:hir",
+    "dep:hir-def",
+    "dep:hir-ty",
+    "dep:base-db",
+    "dep:project-model",
+    "dep:bsl-metadata",
+    "dep:vfs",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:clap",
+]
+dataflow = ["analysis"]
+callgraph = ["analysis"]
+search = ["dep:bsl-search", "dep:code-chunk", "dep:serde", "dep:serde_json"]
+full = ["analysis", "dataflow", "callgraph", "search"]
+
+[dependencies]
+postgres       = "0.19"
+postgres-types = "0.2"
+quick-xml      = { version = "0.36", features = ["serialize"] }
+regex          = "1"
+once_cell      = "1"
+rayon          = "1"
+walkdir        = "2"
+anyhow         = "1"
+encoding_rs    = "0.8"
+parser         = { path = "../vendor/bsl-analyzer/crates/parser" }
+syntax         = { path = "../vendor/bsl-analyzer/crates/syntax" }
+
+# Optional analysis stack (bsl-analyzer 0.2.48)
+ide              = { path = "../vendor/bsl-analyzer/crates/ide", optional = true }
+ide-db           = { path = "../vendor/bsl-analyzer/crates/ide-db", optional = true }
+ide-diagnostics  = { path = "../vendor/bsl-analyzer/crates/ide-diagnostics", optional = true }
+ide-host-core    = { path = "../vendor/bsl-analyzer/crates/ide-host-core", optional = true }
+hir              = { path = "../vendor/bsl-analyzer/crates/hir", optional = true }
+hir-def          = { path = "../vendor/bsl-analyzer/crates/hir-def", optional = true }
+hir-ty           = { path = "../vendor/bsl-analyzer/crates/hir-ty", optional = true }
+base-db          = { path = "../vendor/bsl-analyzer/crates/base-db", optional = true }
+project-model    = { path = "../vendor/bsl-analyzer/crates/project-model", optional = true }
+bsl-metadata     = { path = "../vendor/bsl-analyzer/crates/bsl-metadata", optional = true }
+bsl-search       = { path = "../vendor/bsl-analyzer/crates/bsl-search", optional = true }
+code-chunk       = { path = "../vendor/bsl-analyzer/crates/code-chunk", optional = true }
+vfs              = { path = "../vendor/bsl-analyzer/crates/vfs", optional = true }
+serde            = { version = "1", features = ["derive"], optional = true }
+serde_json       = { version = "1", optional = true }
+clap             = { version = "4", features = ["derive"], optional = true }

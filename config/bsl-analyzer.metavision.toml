@@ -1,0 +1,19 @@
+# Шаблон bsl-analyzer.toml для MetaVision / metavision-mcp.
+# Скопируйте в корень выгрузки 1С как bsl-analyzer.toml или смонтируйте через docker-compose.
+
+[source]
+root = "src/cf"
+# extensions = ["src/cfe/*"]
+
+[diagnostics]
+# locale = "ru"
+
+[search.baseline]
+backend = "postgres"
+
+[search.baseline.postgres]
+schema = "bsl_search"
+url_env = "METAVISION_PARSER_DB_URL"
+
+[search.baseline.workspace_code.policy]
+publish_branches = ["vendor", "develop"]

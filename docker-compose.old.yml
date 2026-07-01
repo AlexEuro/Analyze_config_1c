@@ -1,0 +1,11 @@
+services:
+  metavision:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      METAVISION_SQLITE_JOURNAL_MODE: DELETE
+    volumes:
+      - F:/пг/1c-src2:/config:ro
+      - ./out:/out
+      - ./data:/app/data

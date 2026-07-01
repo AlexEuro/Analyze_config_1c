@@ -1,0 +1,73 @@
+mod baseline_runtime;
+mod context;
+mod document;
+mod domain;
+mod embedder;
+mod engine;
+mod error;
+mod external_baseline;
+mod fingerprint;
+mod hybrid;
+mod index;
+mod lexical;
+mod local_baseline;
+mod merge;
+mod ports;
+mod publish;
+mod resolved_view_search;
+mod resolver;
+mod store;
+mod vector_persist;
+mod workspace_overlay;
+
+pub use baseline_runtime::BaselineOverlaySearchService;
+pub use code_chunk::{Chunk, ChunkKind, Chunker};
+
+/// blake3 of a file's bytes, as the skip hash the local index keys on (see
+/// `Store::file_hash`). Exposed so a fused producer in another crate records the SAME
+/// hash the standalone indexer does, keeping an unchanged file reusable across runs.
+pub fn content_blake3(bytes: &[u8]) -> Vec<u8> {
+    blake3::hash(bytes).as_bytes().to_vec()
+}
+pub use context::file_path_to_module_path;
+pub use document::{
+    semantic_key_for_indexed_document, semantic_text_for_indexed_document, Document,
+};
+pub use domain::{
+    BaselineRef, BaselineSourceConfig, CorpusId, DocumentPath, ExternalBaselineBackend,
+    ExternalBaselineConfig, FileOverlay, IndexedDocument, LexicalHit, OverlayChange, SearchOverlay,
+    SemanticHit, Snapshot, SnapshotId, SnapshotPublishMetadata, SnapshotPublishStats,
+};
+pub use embedder::{Embedder, EmbedderConfig};
+pub use engine::{IndexProgress, SearchConfig, SearchEngine, SearchHit};
+pub use error::SearchError;
+pub use error::SCHEMA_VERSION_CURRENT;
+pub use external_baseline::ExternalBaselineAdapter;
+pub use external_baseline::{
+    BaselineCollectionRecord, BaselineEmbeddingCoverageRecord, BaselineEmbeddingModelRecord,
+    BaselineFileObjectDetails, BaselineFileObjectRecord, BaselineFileObjectReference,
+    BaselineGcReport, BaselineSnapshotDetails, BaselineSnapshotRecord, SemanticPublishPhase,
+    SemanticPublishProgress,
+};
+pub use fingerprint::{fingerprint_documents, fingerprint_indexed_documents};
+pub use hybrid::{fuse_smart, FusedHit, Modality};
+pub use index::{SearchResult, VectorIndex};
+pub use local_baseline::LocalStoreBaselineAdapter;
+pub use merge::{
+    build_merge_context, merge_context_for_collection, merge_lexical, merge_semantic, HitSource,
+    MergeContext, MergedHit,
+};
+pub use ports::{
+    BaselineLexicalSearch, BaselineManifestFile, BaselineSemanticSearch, EmbeddingGenerator,
+    EmbeddingStore, GraphContextProvider, LexicalSearchIndex, OverlayBuilder, ResolvedViewService,
+    SnapshotCatalog, SnapshotContentStore, SnapshotPublisher, VectorSearchIndex,
+    WorkspaceBaselineManifest, WorkspaceBaselineManifestStore,
+};
+pub use publish::{
+    BaselinePublishReport, BaselinePublisher, EmbeddingExecutionPolicy, EmbeddingProgress,
+    SharedEmbeddingPublishStats, SharedEmbeddingPublisher,
+};
+pub use resolved_view_search::lexical_hits as lexical_hits_for_resolved_view;
+pub use resolver::{InMemoryResolvedViewResolver, ResolvedView};
+pub use store::{BaselineManifestRecord, ChunkInfo, Store, TextSearchResult};
+pub use workspace_overlay::{BaselineHashMode, RefreshPlan, WorkspaceOverlayStats};

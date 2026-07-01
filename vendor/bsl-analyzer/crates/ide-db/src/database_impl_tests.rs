@@ -1,0 +1,2734 @@
+use std::sync::Arc;
+
+use base_db::{RootQueryDb, SourceDatabase, SourceRoot, SourceRootId};
+use hir::{DefDatabase, ModuleId};
+use vfs::FileId;
+use vfs::{file_set::FileSet, VfsPath};
+
+use super::RootDatabaseImpl;
+use crate::RootDatabase;
+
+#[test]
+fn workspace_load_gate_stubs_whole_config_loading() {
+    use crate::metadata::{intern_configuration_path, MetadataDb as _};
+
+    // An on-disk config root with one common module: the whole-config loader
+    // parses it when, and only when, the load gate is open.
+    let root =
+        std::env::temp_dir().join(format!("bsl_load_gate_{}_{}", std::process::id(), line!()));
+    let cm_dir = root.join("CommonModules");
+    // The whole-config loader lists module DIRECTORIES and pairs each with its
+    // sibling XML, so both must exist.
+    std::fs::create_dir_all(cm_dir.join("МойМодуль/Ext")).unwrap();
+    std::fs::write(cm_dir.join("МойМодуль/Ext/Module.bsl"), "").unwrap();
+    std::fs::write(
+        cm_dir.join("МойМодуль.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <CommonModule uuid="00000000-0000-0000-0000-000000000031">
+        <Properties><Name>МойМодуль</Name><Server>true</Server></Properties>
+    </CommonModule>
+</MetaDataObject>"#,
+    )
+    .unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    assert!(db.workspace_load_complete(), "the gate defaults to open for batch hosts");
+    let root_str = root.to_string_lossy().to_string();
+
+    db.set_workspace_load_complete(false);
+    {
+        let rev = db.config_root_revision_for_path(&root);
+        let path_input = intern_configuration_path(&db, &root_str, rev);
+        let gated = db.load_configuration(path_input);
+        assert!(
+            gated.find_common_module("МойМодуль").is_none(),
+            "a closed gate must resolve nothing instead of parsing the config"
+        );
+    }
+
+    db.set_workspace_load_complete(true);
+    let rev = db.config_root_revision_for_path(&root);
+    let path_input = intern_configuration_path(&db, &root_str, rev);
+    let loaded = db.load_configuration(path_input);
+    assert!(
+        loaded.find_common_module("МойМодуль").is_some(),
+        "reopening the gate must load the real configuration"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn parse_mdo_query_parses_catalog_from_overlay() {
+    use crate::metadata::{parse_mdo_query, MdoFiles};
+    use bsl_metadata::MdoType;
+
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/Catalogs/Справочник1.xml"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    let xml = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../bsl-metadata/fixtures/designer/Catalogs/Справочник1.xml"
+    ));
+    db.set_file_text(file_id, xml);
+
+    let files = MdoFiles::new(&db, MdoType::Catalog, file_id, None);
+    let mdo = parse_mdo_query(&db, files).expect("catalog parsed via per-MDO query");
+    assert_eq!(mdo.name, "Справочник1");
+
+    // Re-query without any change returns the memoised Arc.
+    let again = parse_mdo_query(&db, files).expect("catalog parsed again");
+    assert!(Arc::ptr_eq(&mdo, &again), "parse_mdo_query should memoise");
+}
+
+#[test]
+fn resolve_metadata_object_isolates_content_and_structure() {
+    use crate::metadata::{config_index, resolve_metadata_object, MdoEntry, MetadataListingInput};
+    use bsl_metadata::MdoType;
+    use salsa::Setter;
+
+    fn catalog_xml(name: &str, uuid: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="{uuid}">
+        <Properties><Name>{name}</Name><CodeLength>9</CodeLength></Properties>
+    </Catalog>
+</MetaDataObject>"#
+        )
+    }
+
+    let mut db = RootDatabaseImpl::new();
+    let f1 = FileId(0);
+    let f2 = FileId(1);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(f1, VfsPath::new("/Catalogs/Справочник1.xml"));
+    file_set.insert(f2, VfsPath::new("/Catalogs/Товары.xml"));
+    db.set_source_root(SourceRootId(1), SourceRoot::new_local(file_set));
+    db.set_file_source_root(f1, SourceRootId(1));
+    db.set_file_source_root(f2, SourceRootId(1));
+
+    db.set_file_text(
+        f1,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../bsl-metadata/fixtures/designer/Catalogs/Справочник1.xml"
+        )),
+    );
+    db.set_file_text(f2, &catalog_xml("Товары", "00000000-0000-0000-0000-000000000002"));
+
+    // Structure listing carries only Справочник1 at first.
+    let listing = MetadataListingInput::new(
+        &db,
+        Arc::new(vec![MdoEntry {
+            kind: MdoType::Catalog,
+            name: "Справочник1".to_string(),
+            main: f1,
+            predefined: None,
+        }]),
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+    );
+    assert_eq!(config_index(&db, listing).len(), 1);
+
+    let c1 = resolve_metadata_object(&db, listing, MdoType::Catalog, "Справочник1".to_string())
+        .expect("Справочник1 resolves");
+    assert_eq!(c1.name, "Справочник1");
+
+    // Case-insensitive lookup.
+    assert!(
+        resolve_metadata_object(&db, listing, MdoType::Catalog, "справочник1".to_string())
+            .is_some(),
+        "lookup must be case-insensitive"
+    );
+
+    // An absent name resolves to None — and this miss depends on config_index,
+    // so adding the MDO later must invalidate it.
+    assert!(
+        resolve_metadata_object(&db, listing, MdoType::Catalog, "Товары".to_string()).is_none(),
+        "Товары is not in the listing yet"
+    );
+
+    // Re-resolving an unchanged MDO returns the memoised Arc.
+    let c1_again =
+        resolve_metadata_object(&db, listing, MdoType::Catalog, "Справочник1".to_string()).unwrap();
+    assert!(Arc::ptr_eq(&c1, &c1_again), "unchanged resolution must memoise");
+
+    // Structure change: add Товары to the listing.
+    listing.set_entries(&mut db).to(Arc::new(vec![
+        MdoEntry {
+            kind: MdoType::Catalog,
+            name: "Справочник1".to_string(),
+            main: f1,
+            predefined: None,
+        },
+        MdoEntry {
+            kind: MdoType::Catalog, name: "Товары".to_string(), main: f2, predefined: None
+        },
+    ]));
+
+    let tovary = resolve_metadata_object(&db, listing, MdoType::Catalog, "Товары".to_string())
+        .expect("Товары resolves after being added to the structure");
+    assert_eq!(tovary.name, "Товары");
+
+    // The sibling (Справочник1) is untouched by a content edit to Товары: a
+    // content edit re-parses only the edited MDO.
+    let c1_before_edit =
+        resolve_metadata_object(&db, listing, MdoType::Catalog, "Справочник1".to_string()).unwrap();
+    db.set_file_text(f2, &catalog_xml("Товары", "00000000-0000-0000-0000-000000000099"));
+    let tovary_after =
+        resolve_metadata_object(&db, listing, MdoType::Catalog, "Товары".to_string()).unwrap();
+    assert_eq!(tovary_after.name, "Товары");
+    let c1_after_edit =
+        resolve_metadata_object(&db, listing, MdoType::Catalog, "Справочник1".to_string()).unwrap();
+    assert!(
+        Arc::ptr_eq(&c1_before_edit, &c1_after_edit),
+        "a content edit to one MDO must not re-resolve a sibling"
+    );
+}
+
+#[test]
+fn resolve_register_by_name_resolves_via_listing_substrate() {
+    use crate::metadata::{resolve_register_by_name, MdoEntry, MetadataListingInput};
+    use bsl_metadata::MdoType;
+
+    let mut db = RootDatabaseImpl::new();
+    let f = FileId(0);
+    let mut file_set = FileSet::new();
+    file_set.insert(f, VfsPath::new("/InformationRegisters/РегистрСведений1.xml"));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(f, SourceRootId(0));
+    db.set_file_text(
+        f,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../bsl-metadata/fixtures/designer/InformationRegisters/РегистрСведений1.xml"
+        )),
+    );
+
+    // The register lives in `entries` (MDOs + registers share the listing), keyed
+    // by a register MdoType, so the name-only index picks it up.
+    let listing = MetadataListingInput::new(
+        &db,
+        Arc::new(vec![MdoEntry {
+            kind: MdoType::InformationRegister,
+            name: "РегистрСведений1".to_string(),
+            main: f,
+            predefined: None,
+        }]),
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+    );
+
+    let reg = resolve_register_by_name(&db, listing, "РегистрСведений1".to_string())
+        .expect("register resolves by name alone");
+    assert_eq!(reg.mdo_type(), MdoType::InformationRegister);
+    assert_eq!(reg.name(), "РегистрСведений1");
+
+    // BSL is case-insensitive.
+    assert!(
+        resolve_register_by_name(&db, listing, "регистрсведений1".to_string()).is_some(),
+        "by-name lookup must be case-insensitive"
+    );
+
+    // An unrelated name resolves to None — and this miss depends on config_index,
+    // so adding the register later would invalidate it.
+    assert!(
+        resolve_register_by_name(&db, listing, "НетТакогоРегистра".to_string()).is_none(),
+        "unknown register name must not resolve"
+    );
+}
+
+#[test]
+fn resolve_defined_type_isolates_content_and_structure() {
+    use crate::metadata::{
+        defined_type_index, resolve_defined_type, DefinedTypeEntry, MetadataListingInput,
+    };
+    use bsl_metadata::AttributeType;
+    use salsa::Setter;
+
+    fn defined_type_xml(name: &str, inner: &str) -> String {
+        format!(
+            concat!(
+                "<MetaDataObject>",
+                "<DefinedType uuid=\"00000000-0000-0000-0000-000000000010\">",
+                "<Properties><Name>{}</Name><Type><Type>{}</Type></Type></Properties>",
+                "</DefinedType></MetaDataObject>"
+            ),
+            name, inner
+        )
+    }
+
+    let mut db = RootDatabaseImpl::new();
+    let f1 = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(f1, VfsPath::new("/DefinedTypes/ДенежнаяСумма.xml"));
+    db.set_source_root(SourceRootId(1), SourceRoot::new_local(file_set));
+    db.set_file_source_root(f1, SourceRootId(1));
+    db.set_file_text(f1, &defined_type_xml("ДенежнаяСумма", "xs:boolean"));
+
+    let listing = MetadataListingInput::new(
+        &db,
+        Arc::new(Vec::new()),
+        Arc::new(vec![DefinedTypeEntry {
+            name: "ДенежнаяСумма".to_string(), main: f1
+        }]),
+        Arc::new(Vec::new()),
+    );
+    assert_eq!(defined_type_index(&db, listing).lookup("денежнаясумма"), Some(f1));
+
+    let t1 = resolve_defined_type(&db, listing, "ДенежнаяСумма".to_string())
+        .expect("ДенежнаяСумма resolves");
+    assert_eq!(*t1, AttributeType::Boolean);
+
+    // Case-insensitive, and an absent name is None (the miss depends on the index).
+    assert!(resolve_defined_type(&db, listing, "денежнаясумма".to_string()).is_some());
+    assert!(resolve_defined_type(&db, listing, "Нет".to_string()).is_none());
+
+    // Re-resolving unchanged memoises.
+    let t1_again = resolve_defined_type(&db, listing, "ДенежнаяСумма".to_string()).unwrap();
+    assert!(Arc::ptr_eq(&t1, &t1_again), "unchanged resolution must memoise");
+
+    // A content edit re-parses to the new underlying type.
+    db.set_file_text(f1, &defined_type_xml("ДенежнаяСумма", "xs:string"));
+    let t1_edited = resolve_defined_type(&db, listing, "ДенежнаяСумма".to_string()).unwrap();
+    assert!(matches!(*t1_edited, AttributeType::String { .. }), "content edit must re-parse");
+
+    // A structure removal tombstones it.
+    listing.set_defined_types(&mut db).to(Arc::new(Vec::new()));
+    assert!(resolve_defined_type(&db, listing, "ДенежнаяСумма".to_string()).is_none());
+}
+
+#[test]
+fn resolve_common_module_by_name_and_by_body_file() {
+    use crate::metadata::{
+        common_module_index, resolve_common_module, resolve_common_module_by_file,
+        CommonModuleEntry, MetadataListingInput,
+    };
+    use bsl_metadata::traits::MdObject;
+    use salsa::Setter;
+
+    fn common_module_xml(name: &str, global: bool) -> String {
+        format!(
+            concat!(
+                "<MetaDataObject>",
+                "<CommonModule uuid=\"00000000-0000-0000-0000-000000000020\">",
+                "<Properties><Name>{}</Name><Global>{}</Global><Server>true</Server></Properties>",
+                "</CommonModule></MetaDataObject>"
+            ),
+            name, global
+        )
+    }
+
+    let mut db = RootDatabaseImpl::new();
+    let xml_file = FileId(0);
+    let bsl_file = FileId(1);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(xml_file, VfsPath::new("/CommonModules/ОбщегоНазначения.xml"));
+    file_set.insert(bsl_file, VfsPath::new("/CommonModules/ОбщегоНазначения/Ext/Module.bsl"));
+    db.set_source_root(SourceRootId(1), SourceRoot::new_local(file_set));
+    db.set_file_source_root(xml_file, SourceRootId(1));
+    db.set_file_source_root(bsl_file, SourceRootId(1));
+    db.set_file_text(xml_file, &common_module_xml("ОбщегоНазначения", true));
+
+    let listing = MetadataListingInput::new(
+        &db,
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        Arc::new(vec![CommonModuleEntry {
+            name: "ОбщегоНазначения".to_string(),
+            main: xml_file,
+            module_file: Some(bsl_file),
+        }]),
+    );
+
+    // The by-name lookup, the body-file-by-name lookup, and the by-body reverse
+    // index all derive from the listing.
+    assert_eq!(common_module_index(&db, listing).lookup("общегоназначения"), Some(xml_file));
+    assert_eq!(
+        common_module_index(&db, listing).lookup_module_file("общегоназначения"),
+        Some(bsl_file),
+        "the body Ext/Module.bsl must be resolvable by name for method/param validation"
+    );
+    assert!(common_module_index(&db, listing).lookup_module_file("Нет").is_none());
+
+    let m = resolve_common_module(&db, listing, "ОбщегоНазначения".to_string())
+        .expect("module resolves by name");
+    assert_eq!(m.name(), "ОбщегоНазначения");
+    assert!(m.is_global());
+
+    // Case-insensitive; an absent name is None (the miss depends on the index).
+    assert!(resolve_common_module(&db, listing, "общегоназначения".to_string()).is_some());
+    assert!(resolve_common_module(&db, listing, "Нет".to_string()).is_none());
+
+    // Reverse lookup: the module owning its `Ext/Module.bsl`; a non-body file is None.
+    let by_file = resolve_common_module_by_file(&db, listing, bsl_file)
+        .expect("module resolves by its body file");
+    assert_eq!(by_file.name(), "ОбщегоНазначения");
+    assert!(resolve_common_module_by_file(&db, listing, FileId(99)).is_none());
+
+    // Re-resolving unchanged memoises.
+    let m_again = resolve_common_module(&db, listing, "ОбщегоНазначения".to_string()).unwrap();
+    assert!(Arc::ptr_eq(&m, &m_again), "unchanged resolution must memoise");
+
+    // A content edit re-parses the flags.
+    db.set_file_text(xml_file, &common_module_xml("ОбщегоНазначения", false));
+    let m_edited = resolve_common_module(&db, listing, "ОбщегоНазначения".to_string()).unwrap();
+    assert!(!m_edited.is_global(), "content edit must re-parse");
+
+    // A structure removal tombstones both lookups.
+    listing.set_common_modules(&mut db).to(Arc::new(Vec::new()));
+    assert!(resolve_common_module(&db, listing, "ОбщегоНазначения".to_string()).is_none());
+    assert!(resolve_common_module_by_file(&db, listing, bsl_file).is_none());
+}
+
+#[test]
+fn test_root_database_basic() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(file_id, "Процедура Тест() КонецПроцедуры");
+
+    let parse = db.parse(file_id);
+    assert!(!parse.has_errors());
+
+    let tree = db.item_tree(file_id);
+    assert_eq!(tree.top_level_items().len(), 1);
+
+    let module_id = ModuleId::new(file_id);
+    let module_data = db.module_data(module_id);
+    assert_eq!(module_data.procedures.len(), 1);
+    assert_eq!(module_data.functions.len(), 0);
+    assert_eq!(module_data.variables.len(), 0);
+}
+
+#[test]
+fn test_incremental_item_tree() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(file_id, "Процедура Тест() КонецПроцедуры");
+    let tree1 = db.item_tree(file_id);
+    assert_eq!(tree1.top_level_items().len(), 1);
+
+    db.set_file_text(
+        file_id,
+        r#"
+Процедура Тест1() КонецПроцедуры
+Функция Тест2() КонецФункции
+        "#,
+    );
+    let tree2 = db.item_tree(file_id);
+    assert_eq!(tree2.top_level_items().len(), 2);
+}
+
+#[test]
+fn test_symbol_tree_query() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"
+Процедура ПерваяПроцедура()
+КонецПроцедуры
+
+Функция ВтораяФункция() Экспорт
+КонецФункции
+
+Перем МодульнаяПеременная;
+        "#,
+    );
+
+    let module_id = ModuleId::new(file_id);
+    let symbol_tree = db.symbol_tree(module_id);
+
+    assert_eq!(symbol_tree.methods().count(), 2);
+    assert_eq!(symbol_tree.variables().count(), 1);
+    assert_eq!(symbol_tree.exported_methods().count(), 1);
+}
+
+#[test]
+fn test_symbol_tree_caching() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(file_id, "Процедура Тест() КонецПроцедуры");
+
+    let module_id = ModuleId::new(file_id);
+    let tree1 = db.symbol_tree(module_id);
+    assert_eq!(tree1.methods().count(), 1);
+
+    let tree2 = db.symbol_tree(module_id);
+    assert_eq!(tree2.methods().count(), 1);
+
+    assert!(Arc::ptr_eq(&tree1, &tree2));
+}
+
+#[test]
+fn test_symbol_tree_invalidation() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(file_id, "Процедура Тест1() КонецПроцедуры");
+
+    let module_id = ModuleId::new(file_id);
+    let tree1 = db.symbol_tree(module_id);
+    assert_eq!(tree1.methods().count(), 1);
+
+    db.set_file_text(
+        file_id,
+        r#"
+Процедура Тест1() КонецПроцедуры
+Функция Тест2() КонецФункции
+        "#,
+    );
+
+    let tree2 = db.symbol_tree(module_id);
+    assert_eq!(tree2.methods().count(), 2);
+
+    assert!(!Arc::ptr_eq(&tree1, &tree2));
+}
+
+#[test]
+fn test_symbol_tree_case_insensitive() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(file_id, "Процедура МояПроцедура() КонецПроцедуры");
+
+    let module_id = ModuleId::new(file_id);
+    let symbol_tree = db.symbol_tree(module_id);
+
+    use hir::Name;
+    assert!(symbol_tree.find_method(&Name::new("МояПроцедура")).is_some());
+    assert!(symbol_tree.find_method(&Name::new("мояпроцедура")).is_some());
+    assert!(symbol_tree.find_method(&Name::new("МОЯПРОЦЕДУРА")).is_some());
+}
+
+#[test]
+fn test_symbol_tree_multi_file() {
+    let mut db = RootDatabaseImpl::new();
+
+    let mut file_set = FileSet::new();
+    let file1 = FileId(0);
+    let file2 = FileId(1);
+    file_set.insert(file1, VfsPath::new("/module1.bsl"));
+    file_set.insert(file2, VfsPath::new("/module2.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file1, SourceRootId(0));
+    db.set_file_source_root(file2, SourceRootId(0));
+
+    db.set_file_text(file1, "Процедура Метод1() КонецПроцедуры");
+
+    db.set_file_text(file2, "Функция Метод2() Экспорт КонецФункции");
+
+    let module1 = ModuleId::new(file1);
+    let tree1 = db.symbol_tree(module1);
+    assert_eq!(tree1.methods().count(), 1);
+    assert_eq!(tree1.exported_methods().count(), 0);
+
+    let module2 = ModuleId::new(file2);
+    let tree2 = db.symbol_tree(module2);
+    assert_eq!(tree2.methods().count(), 1);
+    assert_eq!(tree2.exported_methods().count(), 1);
+}
+
+#[test]
+fn test_resolver_resolve_module_method() {
+    use hir::Resolver;
+    use hir::{ModuleId, Name};
+
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+    let module_id = ModuleId::new(file_id);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"
+Процедура МояПроцедура()
+КонецПроцедуры
+
+Функция МояФункция() Экспорт
+КонецФункции
+        "#,
+    );
+
+    let resolver = Resolver::for_module(module_id);
+
+    let method_id = resolver.resolve_module_method(&db, &Name::new("МояПроцедура"));
+    assert!(method_id.is_some());
+    assert_eq!(method_id.unwrap().module, module_id);
+
+    let method_id = resolver.resolve_module_method(&db, &Name::new("МояФункция"));
+    assert!(method_id.is_some());
+    assert_eq!(method_id.unwrap().module, module_id);
+
+    let method_id = resolver.resolve_module_method(&db, &Name::new("НеСуществует"));
+    assert!(method_id.is_none());
+}
+
+#[test]
+fn test_resolver_resolve_module_method_case_insensitive() {
+    use hir::Resolver;
+    use hir::{ModuleId, Name};
+
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+    let module_id = ModuleId::new(file_id);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(file_id, "Процедура МояПроцедура() КонецПроцедуры");
+
+    let resolver = Resolver::for_module(module_id);
+
+    assert!(resolver.resolve_module_method(&db, &Name::new("МояПроцедура")).is_some());
+    assert!(resolver.resolve_module_method(&db, &Name::new("мояпроцедура")).is_some());
+    assert!(resolver.resolve_module_method(&db, &Name::new("МОЯПРОЦЕДУРА")).is_some());
+}
+
+#[test]
+fn test_resolver_resolve_module_variable() {
+    use hir::Resolver;
+    use hir::{ModuleId, Name};
+
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+    let module_id = ModuleId::new(file_id);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(file_id, "Перем МодульнаяПеременная Экспорт;");
+
+    let resolver = Resolver::for_module(module_id);
+
+    let var_id = resolver.resolve_module_variable(&db, &Name::new("МодульнаяПеременная"));
+    assert!(var_id.is_some());
+    assert_eq!(var_id.unwrap().module, module_id);
+
+    let var_id = resolver.resolve_module_variable(&db, &Name::new("НеСуществует"));
+    assert!(var_id.is_none());
+}
+
+#[test]
+fn test_resolver_resolve_name_hierarchy() {
+    use hir::ExprScopes;
+    use hir::{ModuleId, Name};
+    use hir::{Resolution, Resolver};
+
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+    let module_id = ModuleId::new(file_id);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"
+Процедура Метод()
+КонецПроцедуры
+
+Перем Переменная;
+        "#,
+    );
+
+    let mut expr_scopes = ExprScopes::new();
+    expr_scopes.add_parameter(Name::new("Параметр"));
+
+    let root_scope = expr_scopes.root_scope();
+    let resolver =
+        Resolver::for_module(module_id).push_expr_scope(Arc::new(expr_scopes), root_scope);
+
+    let resolved = resolver.resolve_name(&db, &Name::new("Параметр"));
+    assert!(matches!(resolved, Some(Resolution::Local(_))));
+
+    let resolved = resolver.resolve_name(&db, &Name::new("Метод"));
+    assert!(matches!(resolved, Some(Resolution::Method(_))));
+
+    let resolved = resolver.resolve_name(&db, &Name::new("Переменная"));
+    assert!(matches!(resolved, Some(Resolution::Variable(_))));
+
+    let resolved = resolver.resolve_name(&db, &Name::new("НеСуществует"));
+    assert!(resolved.is_none());
+}
+
+#[test]
+fn test_resolver_shadowing_local_over_module() {
+    use hir::ExprScopes;
+    use hir::{ModuleId, Name};
+    use hir::{Resolution, Resolver};
+
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+    let module_id = ModuleId::new(file_id);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(file_id, "Перем Значение;");
+
+    let mut expr_scopes = ExprScopes::new();
+    expr_scopes.add_local_variable(expr_scopes.root_scope(), Name::new("Значение"));
+
+    let root_scope = expr_scopes.root_scope();
+    let resolver =
+        Resolver::for_module(module_id).push_expr_scope(Arc::new(expr_scopes), root_scope);
+
+    let resolved = resolver.resolve_name(&db, &Name::new("Значение"));
+    assert!(matches!(resolved, Some(Resolution::Local(_))));
+}
+
+#[test]
+fn test_resolver_with_workspace_scope() {
+    use hir::ModuleId;
+    use hir::Resolver;
+
+    let file_id = FileId(0);
+    let module_id = ModuleId::new(file_id);
+
+    let resolver = Resolver::with_workspace_scope(module_id);
+
+    assert_eq!(resolver.scopes.len(), 2);
+}
+
+#[test]
+fn test_resolver_cross_module_gated_by_configurations() {
+    use hir::{ModuleId, Name, PathResolution, QualifiedName, Resolver};
+
+    let mut db = RootDatabaseImpl::new();
+    let test_file = FileId(0);
+    let om_file = FileId(1);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(test_file, VfsPath::new("/test.bsl"));
+    file_set.insert(om_file, VfsPath::new("/CommonModules/ОбщегоНазначения/Ext/Module.bsl"));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(test_file, SourceRootId(0));
+    db.set_file_source_root(om_file, SourceRootId(0));
+
+    db.set_file_text(test_file, "Процедура Тест() КонецПроцедуры");
+    db.set_file_text(om_file, "Функция ПолучитьЗначение() Экспорт\n    Возврат 1;\nКонецФункции");
+
+    let resolver = Resolver::with_workspace_scope(ModuleId::new(test_file));
+    let path = QualifiedName::from_segments([
+        Name::new("ОбщегоНазначения"),
+        Name::new("ПолучитьЗначение"),
+    ]);
+    let before = resolver.resolve_path(&db, &path);
+    assert!(
+        matches!(before, PathResolution::Method(_)),
+        "baseline: empty-config fallback must still resolve path-based lookup, got {:?}",
+        before
+    );
+
+    db.set_all_config_paths(vec![(None, std::path::PathBuf::from("/does-not-exist"))]);
+
+    let after = resolver.resolve_path(&db, &path);
+    assert!(
+        matches!(after, PathResolution::Unresolved(_)),
+        "with a config registered but no matching declaration, resolution must fail, got {:?}",
+        after
+    );
+}
+
+#[test]
+fn resolve_register_by_name_maps_to_configured_mdo_type() {
+    use bsl_metadata::MdoType;
+    use hir::{ModuleId, Name, Resolver};
+
+    let mut db = RootDatabaseImpl::new();
+    let file = FileId(0);
+    let mut file_set = FileSet::new();
+    file_set.insert(file, VfsPath::new("/Documents/Док/Ext/ObjectModule.bsl"));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file, SourceRootId(0));
+    db.set_file_text(file, "Процедура ОбработкаПроведения() КонецПроцедуры");
+
+    let config_path =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer").to_string();
+    db.set_all_config_paths(vec![(None, std::path::PathBuf::from(config_path))]);
+
+    let resolver = Resolver::with_workspace_scope(ModuleId::new(file));
+
+    // The movement syntax carries only the register name; the config supplies the type.
+    assert_eq!(
+        resolver.resolve_register_by_name(&db, &Name::new("РегистрСведений1")),
+        Some((MdoType::InformationRegister, Name::new("РегистрСведений1"))),
+        "a register name must resolve to its configured metadata type"
+    );
+    // BSL is case-insensitive.
+    assert!(resolver.resolve_register_by_name(&db, &Name::new("регистрсведений1")).is_some());
+    // An unknown name is surfaced as unresolved rather than guessed.
+    assert_eq!(resolver.resolve_register_by_name(&db, &Name::new("НетТакогоРегистра")), None);
+}
+
+#[test]
+fn test_all_sdbl_in_file_basic() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура Тест()
+    Запрос = "ВЫБРАТЬ Код ИЗ Справочник.Товары";
+КонецПроцедуры"#,
+    );
+
+    let queries = db.all_sdbl_in_file(file_id);
+    assert_eq!(queries.len(), 1, "Should extract 1 SDBL query");
+    assert!(queries[0].1.is_valid(), "SDBL should parse successfully");
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура Тест()
+    Запрос1 = "ВЫБРАТЬ Код ИЗ Справочник.Товары";
+    Запрос2 = "ВЫБРАТЬ Наименование ИЗ Справочник.Категории";
+КонецПроцедуры"#,
+    );
+
+    let queries = db.all_sdbl_in_file(file_id);
+    assert_eq!(queries.len(), 2, "Should extract 2 SDBL queries");
+    assert!(queries.iter().all(|(_, q)| q.is_valid()));
+}
+
+#[test]
+fn sdbl_hir_resolves_tables_via_per_mdo_accessors() {
+    use sdbl_hir::ResolvedTable;
+
+    fn db_with_query(with_config: bool) -> (RootDatabaseImpl, FileId) {
+        let mut db = RootDatabaseImpl::new();
+        let file_id = FileId(0);
+        let mut file_set = FileSet::new();
+        file_set.insert(file_id, VfsPath::new("/test.bsl"));
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+        db.set_file_source_root(file_id, SourceRootId(0));
+        db.set_file_text(
+            file_id,
+            r#"Процедура Тест()
+    Запрос = "ВЫБРАТЬ Код ИЗ Справочник.Справочник1";
+КонецПроцедуры"#,
+        );
+        if with_config {
+            let config_path =
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer");
+            db.set_all_config_paths(vec![(None, std::path::PathBuf::from(config_path))]);
+        }
+        (db, file_id)
+    }
+
+    fn from_table_fields(entries: &crate::SdblHirEntries) -> Vec<String> {
+        let package = &entries.first().expect("one SDBL package").1;
+        let query = package.queries().first().expect("one query");
+        let table = query.hir.from.first().expect("one FROM table");
+        match &table.metadata {
+            Some(ResolvedTable::Metadata { fields, .. }) => {
+                fields.iter().map(|f| f.name.clone()).collect()
+            }
+            other => panic!("FROM table must resolve to a metadata table, got {other:?}"),
+        }
+    }
+
+    // With a config root the db-backed resolver resolves Справочник1 through the
+    // per-MDO accessor, so the FROM table carries its declared attributes.
+    let (db, file_id) = db_with_query(true);
+    let fields = from_table_fields(&db.sdbl_hir_in_file(file_id));
+    assert!(
+        fields.iter().any(|f| f == "Реквизит1"),
+        "resolved table must expose its declared attribute, got: {fields:?}"
+    );
+
+    // Without any config root the resolver is gated off (has_config_root == false),
+    // so lowering resolves no fields — preserving the pre-narrowing contract that a
+    // standalone module with no config does not validate query tables.
+    let (db, file_id) = db_with_query(false);
+    let fields = from_table_fields(&db.sdbl_hir_in_file(file_id));
+    assert!(
+        fields.is_empty(),
+        "without a config root the table must carry no resolved fields, got: {fields:?}"
+    );
+}
+
+#[test]
+fn test_all_sdbl_in_file_keyword_filter() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура Тест()
+    Строка = "Это просто строка без ключевых слов";
+    Запрос = "ВЫБРАТЬ * ИЗ Справочник.Товары";
+КонецПроцедуры"#,
+    );
+
+    let queries = db.all_sdbl_in_file(file_id);
+    assert_eq!(queries.len(), 1, "Should filter by SELECT/ВЫБРАТЬ keyword");
+    assert!(queries[0].1.query_text.contains("ВЫБРАТЬ"));
+}
+
+#[test]
+fn test_all_sdbl_in_file_multiline() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура Тест()
+    Запрос = "ВЫБРАТЬ
+             |    Ссылка,
+             |    Наименование
+             |ИЗ Справочник.Товары";
+КонецПроцедуры"#,
+    );
+
+    let queries = db.all_sdbl_in_file(file_id);
+    assert_eq!(queries.len(), 1, "Should extract multiline SDBL query");
+    assert!(queries[0].1.is_valid(), "Multiline query should parse successfully");
+
+    let query_text = &queries[0].1.query_text;
+    assert!(query_text.contains("Ссылка"));
+    assert!(query_text.contains("Наименование"));
+    assert!(query_text.contains("Справочник.Товары"));
+}
+
+#[test]
+fn test_all_sdbl_in_file_assignment_patterns() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура Тест()
+    // Direct assignment
+    Запрос1 = "ВЫБРАТЬ * ИЗ Справочник.Товары";
+
+    // Assignment in method call
+    Результат = ВыполнитьЗапрос("ВЫБРАТЬ * ИЗ Документ.Продажа");
+
+    // Assignment in array
+    Массив = Новый Массив();
+    Массив.Добавить("ВЫБРАТЬ * ИЗ Регистр.Остатки");
+КонецПроцедуры"#,
+    );
+
+    let queries = db.all_sdbl_in_file(file_id);
+    assert_eq!(queries.len(), 3, "Should extract queries from various contexts");
+
+    for (_, query_info) in queries.iter() {
+        assert!(query_info.is_valid(), "All queries should parse successfully");
+    }
+}
+
+#[test]
+fn test_all_sdbl_in_file_with_parameters() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура ПолучитьДанные()
+    Запрос = "ВЫБРАТЬ
+             |    Ссылка,
+             |    Наименование
+             |ИЗ Справочник.Товары
+             |ГДЕ
+             |    Код = &Значение1
+             |    И Наименование ПОДОБНО &Значение2
+             |    И Родитель = &Значение3";
+КонецПроцедуры"#,
+    );
+
+    let queries = db.all_sdbl_in_file(file_id);
+
+    assert_eq!(queries.len(), 1, "Should extract query with parameters");
+
+    assert!(queries[0].1.is_valid(), "Query with parameters should parse successfully");
+
+    assert!(queries[0].1.query_text.contains("&Значение1"));
+    assert!(queries[0].1.query_text.contains("&Значение2"));
+    assert!(queries[0].1.query_text.contains("&Значение3"));
+}
+
+#[test]
+fn test_module_metadata_creation() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/CommonModules/ОбщегоНазначения/Ext/Module.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(file_id, "Процедура Тест() КонецПроцедуры");
+
+    let module_id = ModuleId::new(file_id);
+    let metadata = db.module_metadata(module_id);
+
+    assert_eq!(
+        metadata.module_type,
+        bsl_metadata::ModuleType::CommonModule,
+        "Should detect CommonModule type from path"
+    );
+}
+
+#[test]
+fn test_module_bodies_and_metadata_separate() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(file_id, "Процедура Тест() КонецПроцедуры");
+
+    let module_id = ModuleId::new(file_id);
+    let _module_bodies = db.module_bodies(module_id);
+    let _module_metadata = db.module_metadata(module_id);
+}
+
+#[test]
+fn test_module_metadata_cache_invalidation() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(file_id, "Процедура Тест() КонецПроцедуры");
+    let module_id = ModuleId::new(file_id);
+    let _metadata1 = db.module_metadata(module_id);
+
+    db.set_file_text(file_id, "Процедура Тест2() КонецПроцедуры");
+    let _metadata2 = db.module_metadata(module_id);
+}
+
+/// A metadata XML change under one config root must reload only that root's
+/// configuration; a sibling root's loaded `Configuration` stays memoized.
+#[test]
+fn metadata_xml_change_invalidates_only_its_config_root() {
+    fn write_catalog(dir: &std::path::Path, name: &str, uuid: &str) {
+        std::fs::create_dir_all(dir.join("Catalogs")).unwrap();
+        std::fs::write(
+            dir.join(format!("Catalogs/{name}.xml")),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="{uuid}">
+        <Properties><Name>{name}</Name><CodeLength>9</CodeLength></Properties>
+    </Catalog>
+</MetaDataObject>"#,
+            ),
+        )
+        .unwrap();
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let main_root = temp.path().join("src/cf");
+    let ext_root = temp.path().join("src/cfe/X");
+    std::fs::create_dir_all(&main_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+    std::fs::write(main_root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(ext_root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    write_catalog(&main_root, "Товары", "00000000-0000-0000-0000-000000000001");
+    write_catalog(&ext_root, "ДопДанные", "00000000-0000-0000-0000-000000000002");
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![
+        (None, main_root.clone()),
+        (Some("X".to_string()), ext_root.clone()),
+    ]);
+
+    let main_file = FileId(0);
+    let ext_file = FileId(1);
+    let mut file_set = FileSet::new();
+    let main_path = main_root.join("CommonModules/М/Ext/Module.bsl");
+    let ext_path = ext_root.join("CommonModules/М/Ext/Module.bsl");
+    file_set.insert(main_file, VfsPath::new(main_path.to_string_lossy().as_ref()));
+    file_set.insert(ext_file, VfsPath::new(ext_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(main_file, SourceRootId(0));
+    db.set_file_source_root(ext_file, SourceRootId(0));
+    db.set_file_text(main_file, "Процедура Т() КонецПроцедуры");
+    db.set_file_text(ext_file, "Процедура Т() КонецПроцедуры");
+
+    let main_before = db.get_configuration(main_file).expect("main config loads");
+    let ext_before = db.get_configuration(ext_file).expect("ext config loads");
+    assert_eq!(main_before.metadata_objects().len(), 1);
+
+    // Add a second catalog to the MAIN root only, then bump that root.
+    let new_xml = main_root.join("Catalogs/Услуги.xml");
+    write_catalog(&main_root, "Услуги", "00000000-0000-0000-0000-000000000003");
+    db.bump_config_for_path(&new_xml);
+
+    let main_after = db.get_configuration(main_file).expect("main config reloads");
+    let ext_after = db.get_configuration(ext_file).expect("ext config still loads");
+
+    assert!(
+        !Arc::ptr_eq(&main_before, &main_after),
+        "main root's config must reload after its XML changed"
+    );
+    assert_eq!(
+        main_after.metadata_objects().len(),
+        2,
+        "reloaded main config must reflect the added catalog"
+    );
+    assert!(
+        Arc::ptr_eq(&ext_before, &ext_after),
+        "sibling extension config must stay memoized — its XML did not change"
+    );
+}
+
+/// End-to-end proof of the `&ИзменениеИКонтроль` effective merge: code inside a
+/// `#Вставка` is analyzed against the EFFECTIVE module (base text with the marked
+/// body spliced in), so a call to a base-module sibling resolves — no false
+/// `UnresolvedMethodCall` — while a genuinely missing method is still flagged,
+/// which proves the inserted code is really inferred rather than silently dropped.
+#[test]
+fn infer_effective_resolves_base_sibling_in_insertion() {
+    let temp = tempfile::tempdir().unwrap();
+    let main_root = temp.path().join("src/cf");
+    let ext_root = temp.path().join("src/cfe/X");
+    std::fs::create_dir_all(&main_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![
+        (None, main_root.clone()),
+        (Some("X".to_string()), ext_root.clone()),
+    ]);
+
+    let main_file = FileId(0);
+    let ext_file = FileId(1);
+    let mut file_set = FileSet::new();
+    let main_path = main_root.join("CommonModules/М/Ext/Module.bsl");
+    let ext_path = ext_root.join("CommonModules/М/Ext/Module.bsl");
+    file_set.insert(main_file, VfsPath::new(main_path.to_string_lossy().as_ref()));
+    file_set.insert(ext_file, VfsPath::new(ext_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(main_file, SourceRootId(0));
+    db.set_file_source_root(ext_file, SourceRootId(0));
+
+    db.set_file_text(
+        main_file,
+        "Функция Сосед() Экспорт\n\tВозврат 1;\nКонецФункции\n\
+         \n\
+         Функция Цель() Экспорт\n\tВозврат 0;\nКонецФункции",
+    );
+    db.set_file_text(
+        ext_file,
+        "&ИзменениеИКонтроль(\"Цель\")\n\
+         Функция Расш1_Цель()\n\
+         #Вставка\n\
+         \tЗначение1 = Сосед();\n\
+         \tЗначение2 = НетТакого();\n\
+         #КонецВставки\n\
+         \tВозврат 0;\n\
+         КонецФункции",
+    );
+
+    let eid = hir::EffectiveModuleId::new(&db, main_file, ext_file);
+    let result = hir::infer_effective(&db, eid);
+
+    // `var_types` is keyed by the fold-lowered local name and only records non-unknown
+    // RHS types. The base sibling `Сосед()` returns `1`, so `Значение1` must be typed
+    // as Число — and that number type can ONLY come from resolving `Сосед()` against
+    // the effective module's base sibling (no platform global is named `Сосед`). The
+    // missing `НетТакого()` leaves `Значение2` absent, proving the inserted code is
+    // genuinely inferred rather than dropped.
+    use bsl_types::builders::Builders;
+    use stdx::case::CaseExt;
+    let number = db.number(None, None);
+
+    assert_eq!(
+        result.var_types.get(&"Значение1".fold_lower()).copied(),
+        Some(number),
+        "base sibling `Сосед()` (returns 1) called from `#Вставка` must resolve via the \
+         effective module and type `Значение1` as Число; var_types = {:?}",
+        result.var_types.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !result.var_types.contains_key(&"Значение2".fold_lower()),
+        "a missing method `НетТакого()` must stay unresolved (target untyped), proving \
+         the inserted code is genuinely inferred, not dropped; var_types = {:?}",
+        result.var_types.keys().collect::<Vec<_>>()
+    );
+}
+
+/// [high] #2 regression: a `&ИзменениеИКонтроль` method's return type is inferred from
+/// its CHANGED body, and a sibling that calls it in the effective module must see that
+/// changed return — not the base body's. Base `Цель` returns a string; the extension
+/// deletes that and inserts `Возврат 42`, so the effective `Цель` returns Число, and the
+/// (verbatim-copied) caller's `Знач = Цель()` must type as Число. Without the two-pass
+/// effective-return threading this would read the base string return.
+#[test]
+fn infer_effective_uses_changed_method_return_for_sibling_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let main_root = temp.path().join("src/cf");
+    let ext_root = temp.path().join("src/cfe/X");
+    std::fs::create_dir_all(&main_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![
+        (None, main_root.clone()),
+        (Some("X".to_string()), ext_root.clone()),
+    ]);
+
+    let main_file = FileId(0);
+    let ext_file = FileId(1);
+    let mut file_set = FileSet::new();
+    let main_path = main_root.join("CommonModules/М/Ext/Module.bsl");
+    let ext_path = ext_root.join("CommonModules/М/Ext/Module.bsl");
+    file_set.insert(main_file, VfsPath::new(main_path.to_string_lossy().as_ref()));
+    file_set.insert(ext_file, VfsPath::new(ext_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(main_file, SourceRootId(0));
+    db.set_file_source_root(ext_file, SourceRootId(0));
+
+    // The caller is ALSO a change-and-validate method: `infer_effective` materialises only the
+    // changed methods (a copied-base body's inference is never published — its diagnostics are
+    // dropped by the `#Вставка` remap and the extension file shows only the changed methods), so
+    // the sibling that observes the changed return must itself be one of them.
+    db.set_file_text(
+        main_file,
+        "Функция Цель() Экспорт\n\tВозврат \"строка\";\nКонецФункции\n\
+         \n\
+         Функция Вызывающий() Экспорт\n\tВозврат 1;\nКонецФункции",
+    );
+    db.set_file_text(
+        ext_file,
+        "&ИзменениеИКонтроль(\"Цель\")\n\
+         Функция Расш1_Цель()\n\
+         #Удаление\n\
+         \tВозврат \"строка\";\n\
+         #КонецУдаления\n\
+         #Вставка\n\
+         \tВозврат 42;\n\
+         #КонецВставки\n\
+         КонецФункции\n\
+         \n\
+         &ИзменениеИКонтроль(\"Вызывающий\")\n\
+         Функция Расш1_Вызывающий()\n\
+         #Удаление\n\
+         \tВозврат 1;\n\
+         #КонецУдаления\n\
+         #Вставка\n\
+         \tРез = Цель();\n\
+         \tВозврат Рез;\n\
+         #КонецВставки\n\
+         КонецФункции",
+    );
+
+    let eid = hir::EffectiveModuleId::new(&db, main_file, ext_file);
+    let result = hir::infer_effective(&db, eid);
+
+    use bsl_types::builders::Builders;
+    use stdx::case::CaseExt;
+    let number = db.number(None, None);
+
+    assert_eq!(
+        result.var_types.get(&"Рез".fold_lower()).copied(),
+        Some(number),
+        "the changed `Цель` returns Число (Возврат 42), so the changed sibling's `Рез = Цель()` \
+         must type as Число via effective-return threading; var_types = {:?}",
+        result.var_types
+    );
+}
+
+#[test]
+fn test_sdbl_hir_in_file_basic() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура Тест()
+    Запрос = "ВЫБРАТЬ Код ИЗ Справочник.Товары";
+КонецПроцедуры"#,
+    );
+
+    let hirs = db.sdbl_hir_in_file(file_id);
+    assert_eq!(hirs.len(), 1, "Should have 1 SDBL HIR");
+
+    let (_, sdbl_hir) = &hirs[0];
+    assert!(!sdbl_hir.queries()[0].hir.from.is_empty(), "Should have FROM clause");
+    assert_eq!(sdbl_hir.queries()[0].hir.from[0].full_name, "Справочник.Товары");
+}
+
+#[test]
+fn sdbl_hir_for_extension_file_uses_base_configuration_standard_attributes() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let main_root = temp_dir.path().join("src/cf");
+    let extension_root = temp_dir.path().join("src/cfe/BMS_RU_UT");
+    std::fs::create_dir_all(main_root.join("Catalogs")).unwrap();
+    std::fs::create_dir_all(extension_root.join("Catalogs")).unwrap();
+
+    std::fs::write(main_root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(extension_root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(
+        main_root.join("Catalogs/Номенклатура.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="00000000-0000-0000-0000-000000000001">
+        <Properties>
+            <Name>Номенклатура</Name>
+            <Hierarchical>true</Hierarchical>
+            <CodeLength>9</CodeLength>
+            <DescriptionLength>25</DescriptionLength>
+        </Properties>
+    </Catalog>
+</MetaDataObject>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        extension_root.join("Catalogs/Номенклатура.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="00000000-0000-0000-0000-000000000002">
+        <Properties>
+            <ObjectBelonging>Adopted</ObjectBelonging>
+            <Name>Номенклатура</Name>
+        </Properties>
+    </Catalog>
+</MetaDataObject>"#,
+    )
+    .unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![
+        (None, main_root.clone()),
+        (Some("BMS_RU_UT".to_string()), extension_root.clone()),
+    ]);
+
+    let file_id = FileId(0);
+    let file_path = extension_root.join("CommonModules/Модуль/Ext/Module.bsl");
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(file_path.to_string_lossy().as_ref()));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура Тест()
+    Запрос = "ВЫБРАТЬ Номенклатура.Родитель КАК Родитель ИЗ Справочник.Номенклатура КАК Номенклатура";
+КонецПроцедуры"#,
+    );
+
+    let hirs = db.sdbl_hir_in_file(file_id);
+    assert_eq!(hirs.len(), 1, "Should have 1 SDBL HIR");
+
+    let package = &hirs[0].1;
+    let unresolved: Vec<_> = package
+        .source_map
+        .tokens_by_category(sdbl_hir::TokenCategory::UnresolvedFieldName)
+        .iter()
+        .map(|token| token.text.as_str())
+        .collect();
+    let resolved: Vec<_> = package
+        .source_map
+        .tokens_by_category(sdbl_hir::TokenCategory::FieldName)
+        .iter()
+        .map(|token| token.text.as_str())
+        .collect();
+
+    assert!(resolved.contains(&"Родитель"), "Родитель should resolve: {resolved:?}");
+    assert!(!unresolved.contains(&"Родитель"), "Родитель must not be unresolved: {unresolved:?}");
+}
+
+#[test]
+fn test_sdbl_hir_in_file_multiple_queries() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура Тест()
+    Запрос1 = "ВЫБРАТЬ Код ИЗ Справочник.Товары";
+    Запрос2 = "ВЫБРАТЬ Номер ИЗ Документ.РасходнаяНакладная";
+КонецПроцедуры"#,
+    );
+
+    let hirs = db.sdbl_hir_in_file(file_id);
+    assert_eq!(hirs.len(), 2, "Should have 2 SDBL HIRs");
+
+    assert_eq!(hirs[0].1.queries()[0].hir.from[0].full_name, "Справочник.Товары");
+
+    assert_eq!(hirs[1].1.queries()[0].hir.from[0].full_name, "Документ.РасходнаяНакладная");
+}
+
+#[test]
+fn test_sdbl_hir_in_file_caching() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура Тест()
+    Запрос = "ВЫБРАТЬ Код ИЗ Справочник.Товары";
+КонецПроцедуры"#,
+    );
+
+    let hirs1 = db.sdbl_hir_in_file(file_id);
+
+    let hirs2 = db.sdbl_hir_in_file(file_id);
+
+    assert!(Arc::ptr_eq(&hirs1, &hirs2), "Should return cached result");
+}
+
+#[test]
+fn test_sdbl_hir_in_file_invalidation() {
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/test.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура Тест()
+    Запрос = "ВЫБРАТЬ Код ИЗ Справочник.Товары";
+КонецПроцедуры"#,
+    );
+    let hirs1 = db.sdbl_hir_in_file(file_id);
+    assert_eq!(hirs1[0].1.queries()[0].hir.from[0].full_name, "Справочник.Товары");
+
+    db.set_file_text(
+        file_id,
+        r#"Процедура Тест()
+    Запрос = "ВЫБРАТЬ Номер ИЗ Документ.Продажа";
+КонецПроцедуры"#,
+    );
+    let hirs2 = db.sdbl_hir_in_file(file_id);
+
+    assert!(!Arc::ptr_eq(&hirs1, &hirs2), "Should invalidate cache on file change");
+
+    assert_eq!(hirs2[0].1.queries()[0].hir.from[0].full_name, "Документ.Продажа");
+}
+
+#[test]
+fn test_resolved_module_summary_targets() {
+    use hir::call_graph::{CallTarget, EdgeProvenance, ResolvedTarget};
+    use hir::ConfigsDatabase;
+
+    let mut db = RootDatabaseImpl::new();
+    let caller = FileId(0);
+    let utils = FileId(1);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(caller, VfsPath::new("/src/CommonModules/Клиент/Ext/Module.bsl"));
+    file_set.insert(utils, VfsPath::new("/src/CommonModules/Утилиты/Ext/Module.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(caller, SourceRootId(0));
+    db.set_file_source_root(utils, SourceRootId(0));
+
+    db.set_file_text(
+        utils,
+        "Функция ПроверитьИНН() Экспорт КонецФункции\n\
+         Процедура Приватная() КонецПроцедуры",
+    );
+    db.set_file_text(
+        caller,
+        "Процедура ЛокальнаяЦель() Экспорт КонецПроцедуры\n\
+         Процедура Главная() Экспорт\n\
+         ЛокальнаяЦель();\n\
+         Утилиты.ПроверитьИНН();\n\
+         Утилиты.Приватная();\n\
+         НетТакогоМодуля.Метод();\n\
+         КонецПроцедуры",
+    );
+
+    let summary = db.resolved_module_summary(ModuleId::new(caller));
+    let caller_module = ModuleId::new(caller);
+    let utils_module = ModuleId::new(utils);
+
+    let resolved: Vec<_> =
+        summary.edges.iter().filter(|e| e.provenance == EdgeProvenance::Resolved).collect();
+    assert_eq!(resolved.len(), 2, "local + exported-qualified call resolve");
+
+    // Local call resolves to a method in the caller's own module.
+    assert!(resolved.iter().any(|e| matches!(
+        &e.target,
+        ResolvedTarget::Method(m) if m.module == caller_module
+    )));
+    // Exported qualified call resolves to a method in the target common module.
+    assert!(resolved.iter().any(|e| matches!(
+        &e.target,
+        ResolvedTarget::Method(m) if m.module == utils_module
+    )));
+
+    // Non-exported qualified target is visible but unreachable across modules,
+    // and the original target payload is preserved (surfaced, not dropped).
+    let blocked: Vec<_> = summary
+        .edges
+        .iter()
+        .filter(|e| e.provenance == EdgeProvenance::VisibilityBlocked)
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert!(matches!(
+        &blocked[0].target,
+        ResolvedTarget::Unresolved(CallTarget::QualifiedModule { method_name, .. })
+            if method_name.as_str() == "Приватная"
+    ));
+
+    // Unknown module → honestly surfaced as unresolved with its original name preserved.
+    let unresolved: Vec<_> =
+        summary.edges.iter().filter(|e| e.provenance == EdgeProvenance::Unresolved).collect();
+    assert_eq!(unresolved.len(), 1);
+    assert!(matches!(
+        &unresolved[0].target,
+        ResolvedTarget::Unresolved(CallTarget::QualifiedModule { module_name, .. })
+            if module_name.as_str() == "НетТакогоМодуля"
+    ));
+}
+
+#[test]
+fn test_resolved_module_summary_manager_access() {
+    use hir::call_graph::{EdgeProvenance, ResolvedTarget};
+    use hir::ConfigsDatabase;
+
+    let mut db = RootDatabaseImpl::new();
+    let caller = FileId(0);
+    let mgr = FileId(1);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(caller, VfsPath::new("/src/CommonModules/Клиент/Ext/Module.bsl"));
+    file_set.insert(mgr, VfsPath::new("/src/Catalogs/Контрагенты/Ext/ManagerModule.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(caller, SourceRootId(0));
+    db.set_file_source_root(mgr, SourceRootId(0));
+
+    db.set_file_text(
+        mgr,
+        "Функция НайтиПоИНН() Экспорт КонецФункции\n\
+         Процедура Внутренняя() КонецПроцедуры",
+    );
+    db.set_file_text(
+        caller,
+        "Процедура Главная() Экспорт\n\
+         Справочники.Контрагенты.НайтиПоИНН();\n\
+         Справочники.Контрагенты.Внутренняя();\n\
+         Справочники.Контрагенты.СоздатьЭлемент();\n\
+         КонецПроцедуры",
+    );
+
+    let summary = db.resolved_module_summary(ModuleId::new(caller));
+    let mgr_module = ModuleId::new(mgr);
+
+    // A user-defined, exported manager-module method on a fully-literal path resolves to
+    // its node with Resolved trust (the manager module is uniquely determined).
+    assert!(
+        summary.edges.iter().any(|e| e.provenance == EdgeProvenance::Resolved
+            && matches!(&e.target, ResolvedTarget::Method(m) if m.module == mgr_module)),
+        "Справочники.Контрагенты.НайтиПоИНН should resolve to the manager-module method"
+    );
+    // A non-exported manager-module method is visible but unreachable across modules.
+    assert_eq!(
+        summary.edges.iter().filter(|e| e.provenance == EdgeProvenance::VisibilityBlocked).count(),
+        1,
+        "Справочники.Контрагенты.Внутренняя is non-export → VisibilityBlocked"
+    );
+    // A platform creation method (СоздатьЭлемент) is not a user node — it touches
+    // the metadata object, so it resolves to an Mdo target via a ManagerCreates edge.
+    use bsl_metadata::MdoType;
+    use hir::call_graph::EdgeKind;
+    assert!(
+        summary.edges.iter().any(|e| e.provenance == EdgeProvenance::Inferred
+            && e.kind == EdgeKind::ManagerCreates
+            && matches!(&e.target, ResolvedTarget::Mdo { mdo_type, object_name }
+                if *mdo_type == MdoType::Catalog && object_name.as_str() == "Контрагенты")),
+        "Платформенный СоздатьЭлемент should resolve to an Mdo node via manager_creates"
+    );
+}
+
+#[test]
+fn test_workspace_call_graph_callers_and_callees() {
+    use hir::call_graph::{GraphNode, ResolvedTarget};
+    use hir::ConfigsDatabase;
+
+    let mut db = RootDatabaseImpl::new();
+    let caller = FileId(0);
+    let utils = FileId(1);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(caller, VfsPath::new("/src/CommonModules/Клиент/Ext/Module.bsl"));
+    file_set.insert(utils, VfsPath::new("/src/CommonModules/Утилиты/Ext/Module.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(caller, SourceRootId(0));
+    db.set_file_source_root(utils, SourceRootId(0));
+
+    db.set_file_text(utils, "Функция ПроверитьИНН() Экспорт КонецФункции");
+    db.set_file_text(
+        caller,
+        "Процедура Главная() Экспорт\n\
+         Утилиты.ПроверитьИНН();\n\
+         КонецПроцедуры",
+    );
+
+    let caller_module = ModuleId::new(caller);
+    let utils_module = ModuleId::new(utils);
+
+    // Derive the resolved target MethodId without hardcoding a local_id.
+    let caller_summary = db.resolved_module_summary(caller_module);
+    let target = caller_summary
+        .edges
+        .iter()
+        .find_map(|e| match &e.target {
+            ResolvedTarget::Method(m) if m.module == utils_module => Some(*m),
+            _ => None,
+        })
+        .expect("Утилиты.ПроверитьИНН should resolve");
+
+    let graph = db.workspace_call_graph(SourceRootId(0));
+
+    // Reverse adjacency: callers of the utils method include a method in the caller module.
+    let callers = graph.callers(&GraphNode::Method(target));
+    assert!(!callers.is_empty(), "utils method must have a caller");
+    assert!(callers.iter().all(|e| e.to == GraphNode::Method(target)));
+    assert!(callers
+        .iter()
+        .any(|e| matches!(e.from, GraphNode::Method(m) if m.module == caller_module)));
+
+    // Forward adjacency: the caller node lists the utils method as a callee.
+    let caller_node = match &callers[0].from {
+        GraphNode::Method(_) => callers[0].from.clone(),
+        other => panic!("expected a method caller, got {other:?}"),
+    };
+    let callees = graph.callees(&caller_node);
+    assert!(callees.iter().any(|e| e.to == GraphNode::Method(target)));
+}
+
+#[test]
+fn test_workspace_call_graph_module_code_and_multiple_callers() {
+    use hir::call_graph::{GraphNode, ResolvedTarget};
+    use hir::ConfigsDatabase;
+
+    let mut db = RootDatabaseImpl::new();
+    let caller = FileId(0);
+    let utils = FileId(1);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(caller, VfsPath::new("/src/CommonModules/Клиент/Ext/Module.bsl"));
+    file_set.insert(utils, VfsPath::new("/src/CommonModules/Утилиты/Ext/Module.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(caller, SourceRootId(0));
+    db.set_file_source_root(utils, SourceRootId(0));
+
+    db.set_file_text(utils, "Функция Ц() Экспорт КонецФункции");
+    // Two methods plus trailing module-body code all call the same target.
+    db.set_file_text(
+        caller,
+        "Процедура П1() Экспорт\n\
+         Утилиты.Ц();\n\
+         КонецПроцедуры\n\
+         Процедура П2() Экспорт\n\
+         Утилиты.Ц();\n\
+         КонецПроцедуры\n\
+         Утилиты.Ц();",
+    );
+
+    let caller_module = ModuleId::new(caller);
+    let utils_module = ModuleId::new(utils);
+
+    let target = db
+        .resolved_module_summary(caller_module)
+        .edges
+        .iter()
+        .find_map(|e| match &e.target {
+            ResolvedTarget::Method(m) if m.module == utils_module => Some(*m),
+            _ => None,
+        })
+        .expect("Утилиты.Ц should resolve");
+
+    let graph = db.workspace_call_graph(SourceRootId(0));
+    let callers = graph.callers(&GraphNode::Method(target));
+
+    assert_eq!(callers.len(), 3, "two methods + module-body code call the target");
+    assert!(
+        callers.iter().any(|e| e.from == GraphNode::ModuleCode(caller_module)),
+        "module-body call is attributed to the ModuleCode node"
+    );
+    let method_callers = callers.iter().filter(|e| matches!(e.from, GraphNode::Method(_))).count();
+    assert_eq!(method_callers, 2, "П1 and П2 are distinct method callers");
+
+    // The callee is client-capable (default), so no edge — including the
+    // ModuleCode caller — is a client→server crossing.
+    assert!(callers.iter().all(|e| !e.crosses_client_to_server));
+}
+
+#[test]
+fn test_workspace_call_graph_client_server_boundary() {
+    use hir::call_graph::{GraphNode, ResolvedTarget};
+    use hir::ConfigsDatabase;
+
+    let mut db = RootDatabaseImpl::new();
+    let caller = FileId(0);
+    let utils = FileId(1);
+
+    let mut file_set = FileSet::new();
+    file_set.insert(caller, VfsPath::new("/src/CommonModules/Клиент/Ext/Module.bsl"));
+    file_set.insert(utils, VfsPath::new("/src/CommonModules/Сервер/Ext/Module.bsl"));
+    let source_root = SourceRoot::new_local(file_set);
+    db.set_source_root(SourceRootId(0), source_root);
+    db.set_file_source_root(caller, SourceRootId(0));
+    db.set_file_source_root(utils, SourceRootId(0));
+
+    db.set_file_text(
+        utils,
+        "&НаСервере\n\
+         Функция СерверныйМетод() Экспорт КонецФункции\n\
+         &НаКлиентеНаСервере\n\
+         Функция Универсальный() Экспорт КонецФункции",
+    );
+    db.set_file_text(
+        caller,
+        "&НаКлиенте\n\
+         Процедура Клиентский() Экспорт\n\
+         Сервер.СерверныйМетод();\n\
+         Сервер.Универсальный();\n\
+         КонецПроцедуры",
+    );
+
+    let utils_module = ModuleId::new(utils);
+    let resolve = |method: &str| {
+        db.resolved_module_summary(ModuleId::new(caller))
+            .edges
+            .iter()
+            .filter_map(|e| match &e.target {
+                ResolvedTarget::Method(m) if m.module == utils_module => Some(*m),
+                _ => None,
+            })
+            .find(|m| {
+                db.symbol_tree(utils_module)
+                    .find_method_by_id(*m)
+                    .is_some_and(|s| s.name.as_str() == method)
+            })
+            .unwrap_or_else(|| panic!("Сервер.{method} should resolve"))
+    };
+    let server_method = resolve("СерверныйМетод");
+    let universal = resolve("Универсальный");
+
+    let graph = db.workspace_call_graph(SourceRootId(0));
+
+    // Node dispatch is attached: the &НаСервере target is server-only.
+    let dispatch = graph
+        .dispatch(&GraphNode::Method(server_method))
+        .expect("server method must have known dispatch");
+    assert!(dispatch.is_server_only(), "&НаСервере method is server-only");
+
+    // The client→server-only call is flagged as a boundary crossing.
+    let server_callers = graph.callers(&GraphNode::Method(server_method));
+    assert!(!server_callers.is_empty());
+    assert!(
+        server_callers.iter().all(|e| e.crosses_client_to_server),
+        "&НаКлиенте → &НаСервере is a client→server roundtrip"
+    );
+
+    // A &НаКлиентеНаСервере callee is not server-only → NOT a boundary crossing.
+    let universal_callers = graph.callers(&GraphNode::Method(universal));
+    assert!(!universal_callers.is_empty());
+    assert!(
+        universal_callers.iter().all(|e| !e.crosses_client_to_server),
+        "&НаКлиентеНаСервере callee is reachable on the client — no roundtrip"
+    );
+}
+
+#[test]
+fn test_workspace_call_graph_query_ref_links_method_to_mdo() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, EdgeProvenance, GraphNode};
+    use hir::ConfigsDatabase;
+
+    // The SDBL table must resolve against a configuration, so declare the catalog.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("src/cf");
+    std::fs::create_dir_all(root.join("Catalogs")).unwrap();
+    std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(
+        root.join("Catalogs/Номенклатура.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="00000000-0000-0000-0000-000000000001">
+        <Properties>
+            <Name>Номенклатура</Name>
+            <CodeLength>9</CodeLength>
+        </Properties>
+    </Catalog>
+</MetaDataObject>"#,
+    )
+    .unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.clone())]);
+
+    let file_id = FileId(0);
+    let file_path = root.join("CommonModules/Отчеты/Ext/Module.bsl");
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(file_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(
+        file_id,
+        "Процедура Считать() Экспорт\n\
+         Запрос = \"ВЫБРАТЬ Код ИЗ Справочник.Номенклатура\";\n\
+         КонецПроцедуры",
+    );
+
+    let graph = db.workspace_call_graph(SourceRootId(0));
+    let qref = graph
+        .edges()
+        .find(|e| e.kind == EdgeKind::QueryRef)
+        .expect("the query reads Справочник.Номенклатура → one query_ref edge");
+    assert!(matches!(&qref.from, GraphNode::Method(_)), "the reading method is the edge source");
+    assert!(
+        matches!(&qref.to, GraphNode::Mdo { mdo_type, object_name }
+            if *mdo_type == MdoType::Catalog && object_name.as_str() == "Номенклатура"),
+        "the edge targets the read object's Mdo node"
+    );
+    assert_eq!(qref.provenance, EdgeProvenance::Inferred);
+    assert!(!qref.crosses_client_to_server);
+}
+
+/// Golden equivalence: building the whole-config graph through the resident
+/// `GraphIndex` (the streaming-build path) must produce byte-for-byte the same
+/// `WorkspaceCallGraph` as the monolithic Salsa fold, AND the same per-module
+/// `ResolvedModuleSummary` (which carries the VisibilityBlocked/Unresolved
+/// outcomes the graph itself drops).
+///
+/// No configuration is registered, so the visibility gate is a no-op and
+/// resolution proceeds on the path-based module index alone — exactly like the
+/// existing `test_resolved_module_summary_*` fixtures. This lets the calls
+/// actually reach every resolution arm. Coverage is asserted explicitly (below)
+/// so the equality is not silently vacuous.
+#[test]
+fn workspace_call_graph_via_index_matches_salsa_fold() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, EdgeProvenance, ResolvedTarget};
+    use hir::graph_index::{
+        resolve_module_summary_via_index, workspace_call_graph_via_index, GraphIndex,
+    };
+    use hir::ConfigsDatabase;
+
+    let files: &[(&str, &str)] = &[
+        (
+            "/src/CommonModules/Клиент/Ext/Module.bsl",
+            "&НаКлиенте\n\
+             Процедура Главная() Экспорт\n\
+             ЛокальнаяЦель();\n\
+             Сервер.Считать();\n\
+             Сервер.Приватная();\n\
+             НетМодуля.Метод();\n\
+             ЭтотОбъект.НетМетода();\n\
+             Справочники.Контрагенты.НайтиПоИНН();\n\
+             Справочники.Контрагенты.Внутренняя();\n\
+             Справочники.Контрагенты.НетТакого();\n\
+             Справочники.Номенклатура.СоздатьЭлемент();\n\
+             Справочники.Номенклатура.НайтиПоКоду();\n\
+             Оп1 = Новый ОписаниеОповещения(\"ЛокальныйОбработчик\", ЭтотОбъект);\n\
+             Оп2 = Новый ОписаниеОповещения(\"Считать\", Сервер);\n\
+             Оп3 = Новый ОписаниеОповещения(\"Приватная\", Сервер);\n\
+             Оп4 = Новый ОписаниеОповещения(\"Что\", Объекты[0]);\n\
+             ПодключитьОбработчикОжидания(\"ОбновитьЭкран\", 1, Истина);\n\
+             КонецПроцедуры\n\
+             &НаКлиенте\n\
+             Процедура ЛокальнаяЦель() Экспорт КонецПроцедуры\n\
+             &НаКлиенте\n\
+             Процедура ЛокальныйОбработчик(Результат, Параметры) Экспорт КонецПроцедуры\n\
+             &НаКлиенте\n\
+             Процедура ОбновитьЭкран() Экспорт КонецПроцедуры",
+        ),
+        (
+            "/src/CommonModules/Сервер/Ext/Module.bsl",
+            "&НаСервере\n\
+             Функция Считать() Экспорт КонецФункции\n\
+             &НаСервере\n\
+             Функция Приватная() КонецФункции",
+        ),
+        (
+            "/src/Catalogs/Контрагенты/Ext/ManagerModule.bsl",
+            "Функция НайтиПоИНН() Экспорт КонецФункции\n\
+             Процедура Внутренняя() КонецПроцедуры",
+        ),
+    ];
+
+    let mut db = RootDatabaseImpl::new();
+    let mut file_set = FileSet::new();
+    for (i, (path, _)) in files.iter().enumerate() {
+        file_set.insert(FileId(i as u32), VfsPath::new(*path));
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    for (i, (_, text)) in files.iter().enumerate() {
+        let fid = FileId(i as u32);
+        db.set_file_source_root(fid, SourceRootId(0));
+        db.set_file_text(fid, text);
+    }
+
+    // Enumerate modules exactly as the fold does (same iteration order → same
+    // edge insertion order, so the two graphs compare equal).
+    let source_root = db.source_root_input(SourceRootId(0)).root(&db);
+    let file_set = source_root.file_set();
+    let modules: Vec<ModuleId> = source_root
+        .iter()
+        .filter(|&f| hir::is_bsl_source(file_set, f))
+        .map(ModuleId::new)
+        .collect();
+
+    let salsa = db.workspace_call_graph(SourceRootId(0));
+    let index = GraphIndex::build(&db, &modules);
+    let via_index = workspace_call_graph_via_index(&db, &modules, &index);
+
+    assert_eq!(via_index, *salsa, "index-backed graph must equal the Salsa fold");
+
+    // Coverage: prove the caller's summary actually hits every resolution arm, so
+    // the equality above is not vacuous. (The index path equals this summary by
+    // the per-module assertion below, so reaching the arm here proves it there.)
+    let caller = db.resolved_module_summary(ModuleId::new(FileId(0)));
+    let has = |pred: &dyn Fn(&hir::ResolvedCallEdge) -> bool| caller.edges.iter().any(pred);
+    assert!(
+        has(&|e| e.provenance == EdgeProvenance::Resolved
+            && matches!(e.target, ResolvedTarget::Method(_))),
+        "local + exported-qualified → Resolved method"
+    );
+    assert!(
+        caller.edges.iter().filter(|e| e.provenance == EdgeProvenance::VisibilityBlocked).count()
+            >= 2,
+        "non-exported qualified (Приватная) and manager (Внутренняя) → VisibilityBlocked"
+    );
+    assert!(
+        has(&|e| e.provenance == EdgeProvenance::Unresolved),
+        "unknown module / ThisObject method → Unresolved"
+    );
+    assert!(
+        has(&|e| e.provenance == EdgeProvenance::Resolved
+            && matches!(&e.target, ResolvedTarget::Method(m) if m.module == ModuleId::new(FileId(2)))),
+        "exported manager-module method (НайтиПоИНН) on a literal path → Resolved method in the manager module"
+    );
+    assert!(
+        has(&|e| e.kind == EdgeKind::ManagerCreates
+            && matches!(&e.target, ResolvedTarget::Mdo { mdo_type, .. } if *mdo_type == MdoType::Catalog)),
+        "platform СоздатьЭлемент on a manager-less object → Mdo + ManagerCreates"
+    );
+    assert!(
+        has(&|e| e.kind == EdgeKind::ManagerAccess
+            && matches!(e.target, ResolvedTarget::Mdo { .. })),
+        "platform find / absent manager method → Mdo + ManagerAccess"
+    );
+    // String-dispatched callbacks: ЭтотОбъект handler + exported cross-module handler
+    // both resolve to a NotifyRef method edge with StringResolved provenance.
+    assert_eq!(
+        caller
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::NotifyRef
+                && e.provenance == EdgeProvenance::StringResolved
+                && matches!(e.target, ResolvedTarget::Method(_)))
+            .count(),
+        2,
+        "ОписаниеОповещения(ЭтотОбъект) + ОписаниеОповещения(exported Сервер) → 2 NotifyRef methods"
+    );
+    assert!(
+        has(&|e| e.kind == EdgeKind::IdleHandler
+            && e.provenance == EdgeProvenance::StringResolved
+            && matches!(e.target, ResolvedTarget::Method(_))),
+        "ПодключитьОбработчикОжидания → IdleHandler method"
+    );
+    // The non-exported callback (Приватная) is surfaced VisibilityBlocked, never as an
+    // edge; the unsupported receiver (Объекты[0]) yields nothing at all.
+    assert!(
+        !has(&|e| e.kind == EdgeKind::NotifyRef
+            && matches!(&e.target, ResolvedTarget::Method(_))
+            && e.provenance == EdgeProvenance::VisibilityBlocked),
+        "VisibilityBlocked callbacks carry an Unresolved target, not a Method"
+    );
+
+    for &module in &modules {
+        let salsa_summary = db.resolved_module_summary(module);
+        let index_summary = resolve_module_summary_via_index(&db, module, &index);
+        assert_eq!(
+            index_summary, *salsa_summary,
+            "per-module ResolvedModuleSummary must match for {module:?}"
+        );
+    }
+}
+
+/// A `Движения.<Регистр>` movement must resolve to the register's `Mdo` node — and the
+/// Salsa fold and the resident index must agree — given a configuration that supplies the
+/// register's metadata type. Uses the checked-in designer fixture (which defines the
+/// `РегистрСведений1` information register).
+#[test]
+fn register_movement_resolves_to_register_mdo_in_both_paths() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, EdgeProvenance, ResolvedTarget};
+    use hir::graph_index::{resolve_module_summary_via_index, GraphIndex};
+    use hir::ConfigsDatabase;
+
+    let mut db = RootDatabaseImpl::new();
+    let caller = FileId(0);
+    let mut file_set = FileSet::new();
+    file_set.insert(caller, VfsPath::new("/Documents/Док/Ext/ObjectModule.bsl"));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(caller, SourceRootId(0));
+    db.set_file_text(
+        caller,
+        "Процедура ОбработкаПроведения()\n\
+         Движения.РегистрСведений1.Записать();\n\
+         КонецПроцедуры",
+    );
+
+    let config_path =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer").to_string();
+    db.set_all_config_paths(vec![(None, std::path::PathBuf::from(config_path))]);
+
+    let is_register_edge = |e: &hir::ResolvedCallEdge| {
+        e.kind == EdgeKind::RegisterMovement
+            && e.provenance == EdgeProvenance::Inferred
+            && matches!(&e.target, ResolvedTarget::Mdo { mdo_type, object_name }
+                if *mdo_type == MdoType::InformationRegister
+                    && object_name.as_str() == "РегистрСведений1")
+    };
+
+    let salsa_summary = db.resolved_module_summary(ModuleId::new(caller));
+    assert!(
+        salsa_summary.edges.iter().any(is_register_edge),
+        "Движения.РегистрСведений1.Записать() must resolve to the register's Mdo node"
+    );
+
+    let modules = vec![ModuleId::new(caller)];
+    let index = GraphIndex::build(&db, &modules);
+    let index_summary = resolve_module_summary_via_index(&db, ModuleId::new(caller), &index);
+    assert_eq!(
+        index_summary, *salsa_summary,
+        "the resident index must resolve register movements identically to the Salsa fold"
+    );
+}
+
+/// A global-context `ПодключитьОбработчикОжидания` handler that lives in a global common
+/// module (not the calling module) must resolve cross-module, per the platform help. Uses
+/// the designer fixture, which declares one global common module (`ГлобальныйСерверныйМодуль`).
+#[test]
+fn idle_handler_resolves_to_a_global_common_module() {
+    use hir::call_graph::{EdgeKind, EdgeProvenance, ResolvedTarget};
+    use hir::ConfigsDatabase;
+
+    let mut db = RootDatabaseImpl::new();
+    let caller = FileId(0);
+    let global = FileId(1);
+    let mut file_set = FileSet::new();
+    file_set.insert(caller, VfsPath::new("/CommonModules/Вызыватель/Ext/Module.bsl"));
+    file_set
+        .insert(global, VfsPath::new("/CommonModules/ГлобальныйСерверныйМодуль/Ext/Module.bsl"));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(caller, SourceRootId(0));
+    db.set_file_source_root(global, SourceRootId(0));
+    db.set_file_text(
+        caller,
+        "Процедура Старт() Экспорт\n\
+         ПодключитьОбработчикОжидания(\"ОбновитьЭкран\", 5);\n\
+         КонецПроцедуры",
+    );
+    db.set_file_text(global, "Процедура ОбновитьЭкран() Экспорт КонецПроцедуры");
+
+    let config_path =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer").to_string();
+    db.set_all_config_paths(vec![(None, std::path::PathBuf::from(config_path))]);
+
+    let is_global_idle = |e: &hir::ResolvedCallEdge| {
+        e.kind == EdgeKind::IdleHandler
+            && e.provenance == EdgeProvenance::StringResolved
+            && matches!(&e.target, ResolvedTarget::Method(m) if m.module == ModuleId::new(global))
+    };
+
+    let salsa_summary = db.resolved_module_summary(ModuleId::new(caller));
+    assert!(
+        salsa_summary.edges.iter().any(is_global_idle),
+        "an idle handler exported by a global common module must resolve cross-module"
+    );
+
+    // The resident index must resolve the cross-module idle handler identically.
+    use hir::graph_index::{resolve_module_summary_via_index, GraphIndex};
+    let modules = vec![ModuleId::new(caller), ModuleId::new(global)];
+    let index = GraphIndex::build(&db, &modules);
+    let index_summary = resolve_module_summary_via_index(&db, ModuleId::new(caller), &index);
+    assert_eq!(
+        index_summary, *salsa_summary,
+        "the resident index must resolve cross-module idle handlers identically to the Salsa fold"
+    );
+}
+
+/// The batched build path: a call from a module in one batch to a module in
+/// another must resolve through the resident `GraphIndex`, even though the target
+/// module's text is absent from the batch's database. Asserts the edge SET
+/// collected across per-batch databases equals the Salsa fold's.
+#[test]
+fn project_batch_edges_resolves_across_batches() {
+    use hir::call_graph::WorkspaceCallEdge;
+    use hir::graph_index::{project_batch_edges, GraphBuildState, GraphIndex};
+    use hir::ConfigsDatabase;
+
+    let files: &[(&str, &str)] = &[
+        (
+            "/src/CommonModules/A/Ext/Module.bsl",
+            "Процедура Т() Экспорт\nB.Метод();\nКонецПроцедуры",
+        ),
+        ("/src/CommonModules/B/Ext/Module.bsl", "Функция Метод() Экспорт Возврат 1; КонецФункции"),
+    ];
+    let a = FileId(0);
+    let b = FileId(1);
+    let module_a = ModuleId::new(a);
+    let module_b = ModuleId::new(b);
+
+    let make_db = |texts: &[(FileId, &str)]| -> RootDatabaseImpl {
+        let mut db = RootDatabaseImpl::new();
+        let mut file_set = FileSet::new();
+        for (i, (path, _)) in files.iter().enumerate() {
+            file_set.insert(FileId(i as u32), VfsPath::new(*path));
+        }
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+        for (i, _) in files.iter().enumerate() {
+            db.set_file_source_root(FileId(i as u32), SourceRootId(0));
+        }
+        for &(fid, text) in texts {
+            db.set_file_text(fid, text);
+        }
+        db
+    };
+
+    // The index is built over ALL modules (whole config), here from one db.
+    let full = make_db(&[(a, files[0].1), (b, files[1].1)]);
+    let index = GraphIndex::build(&full, &[module_a, module_b]);
+
+    // Batch 0 sees only A's text; batch 1 only B's. A's call to B.Метод must still
+    // resolve through the index.
+    let db0 = make_db(&[(a, files[0].1)]);
+    let db1 = make_db(&[(b, files[1].1)]);
+    let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+    let mut state = GraphBuildState::new();
+    let mut batched: Vec<WorkspaceCallEdge> = Vec::new();
+    batched.extend(project_batch_edges(&pool, &db0, &[module_a], &index, &mut state));
+    batched.extend(project_batch_edges(&pool, &db1, &[module_b], &index, &mut state));
+
+    let salsa = full.workspace_call_graph(SourceRootId(0));
+    let folded: Vec<WorkspaceCallEdge> = salsa.edges().cloned().collect();
+
+    // The cross-batch call resolved (not dropped to Unresolved).
+    assert!(
+        batched.iter().any(|e| matches!(
+            (&e.from, &e.to),
+            (hir::GraphNode::Method(f), hir::GraphNode::Method(t))
+                if f.module == module_a && t.module == module_b
+        )),
+        "A.Т → B.Метод must resolve through the index across batches"
+    );
+
+    // Same edge MULTISET as the fold (order differs — per-batch vs. global
+    // passes). This fixture has no metadata objects, so node spelling cannot
+    // diverge; a per-edge count comparison guards against duplicates too.
+    let count = |edges: &[WorkspaceCallEdge], target: &WorkspaceCallEdge| {
+        edges.iter().filter(|e| *e == target).count()
+    };
+    assert_eq!(batched.len(), folded.len(), "batched and fold edge counts must match");
+    for edge in folded.iter().chain(batched.iter()) {
+        assert_eq!(
+            count(&batched, edge),
+            count(&folded, edge),
+            "edge multiplicity differs between batched build and fold: {edge:?}"
+        );
+    }
+}
+
+#[test]
+fn event_subscription_links_to_its_exported_handler() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, EdgeProvenance, GraphNode};
+    use hir::graph_index::{project_workspace_subscription_edges, GraphBuildState, GraphIndex};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("src/cf");
+    std::fs::create_dir_all(root.join("EventSubscriptions")).unwrap();
+    std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(
+        root.join("EventSubscriptions/ПриЗаписи.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <EventSubscription uuid="00000000-0000-0000-0000-000000000010">
+        <Properties>
+            <Name>ПриЗаписи</Name>
+            <Source><Type>cfg:CatalogObject.Номенклатура</Type></Source>
+            <Event>OnWrite</Event>
+            <Handler>CommonModule.ОбщийМодуль.Обработчик</Handler>
+        </Properties>
+    </EventSubscription>
+</MetaDataObject>"#,
+    )
+    .unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.clone())]);
+
+    let file_id = FileId(0);
+    let file_path = root.join("CommonModules/ОбщийМодуль/Ext/Module.bsl");
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(file_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(file_id, "Процедура Обработчик(Источник, Отказ) Экспорт\nКонецПроцедуры");
+
+    let modules = [ModuleId::new(file_id)];
+    let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+    let mut index = GraphIndex::new();
+    index.add_batch(&pool, &db, &modules);
+
+    let mut state = GraphBuildState::new();
+    let edges = project_workspace_subscription_edges(&db, file_id, &index, &mut state);
+
+    let sub = edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::EventSubscriptionRef)
+        .expect("the subscription handler resolves to one event_subscription edge");
+    assert_eq!(sub.provenance, EdgeProvenance::StringResolved);
+    assert!(
+        matches!(&sub.from, GraphNode::Mdo { mdo_type, object_name }
+            if *mdo_type == MdoType::EventSubscription && object_name.as_str() == "ПриЗаписи"),
+        "edge source is the subscription's Mdo node"
+    );
+    assert!(matches!(&sub.to, GraphNode::Method(_)), "edge target is the handler method");
+}
+
+#[test]
+fn subsystem_membership_links_to_member_objects() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, EdgeProvenance, GraphNode};
+    use hir::graph_index::{project_workspace_subsystem_edges, GraphBuildState};
+
+    // The designer fixture's `Подсистема1` contains an information register and a catalog.
+    let mut db = RootDatabaseImpl::new();
+    let config_path = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../bsl-metadata/fixtures/designer"
+    ));
+    db.set_all_config_paths(vec![(None, config_path)]);
+
+    let file_id = FileId(0);
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/Documents/Док/Ext/ObjectModule.bsl"));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(file_id, "Процедура Х() КонецПроцедуры");
+
+    let mut state = GraphBuildState::new();
+    let edges = project_workspace_subsystem_edges(&db, file_id, &mut state);
+
+    let membership_to = |to_type: MdoType, to_name: &str| {
+        edges.iter().any(|e| {
+            e.kind == EdgeKind::SubsystemMembership
+                && e.provenance == EdgeProvenance::Resolved
+                && matches!(&e.from, GraphNode::Mdo { mdo_type, object_name }
+                    if *mdo_type == MdoType::Subsystem && object_name.as_str() == "Подсистема1")
+                && matches!(&e.to, GraphNode::Mdo { mdo_type, object_name }
+                    if *mdo_type == to_type && object_name.as_str() == to_name)
+        })
+    };
+    assert!(
+        membership_to(MdoType::InformationRegister, "РегистрСведений1"),
+        "subsystem → information-register member edge"
+    );
+    assert!(membership_to(MdoType::Catalog, "Справочник1"), "subsystem → catalog member edge");
+}
+
+#[test]
+fn document_links_to_posted_registers_via_register_records() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, EdgeProvenance, GraphNode};
+    use hir::graph_index::{project_workspace_register_records_edges, GraphBuildState};
+
+    // The designer fixture's `Документ1` declares four registers in its `RegisterRecords`.
+    let mut db = RootDatabaseImpl::new();
+    let config_path = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../bsl-metadata/fixtures/designer"
+    ));
+    db.set_all_config_paths(vec![(None, config_path)]);
+
+    let file_id = FileId(0);
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/Documents/Документ1/Ext/ObjectModule.bsl"));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(file_id, "Процедура Х() КонецПроцедуры");
+
+    let mut state = GraphBuildState::new();
+    let edges = project_workspace_register_records_edges(&db, file_id, &mut state);
+
+    let posts_to = |to_type: MdoType, to_name: &str| {
+        edges.iter().any(|e| {
+            e.kind == EdgeKind::RegisterRecords
+                && e.provenance == EdgeProvenance::Resolved
+                && matches!(&e.from, GraphNode::Mdo { mdo_type, object_name }
+                    if *mdo_type == MdoType::Document && object_name.as_str() == "Документ1")
+                && matches!(&e.to, GraphNode::Mdo { mdo_type, object_name }
+                    if *mdo_type == to_type && object_name.as_str() == to_name)
+        })
+    };
+    assert!(
+        posts_to(MdoType::AccumulationRegister, "РегистрНакопления1"),
+        "document → accumulation-register post edge"
+    );
+    assert!(
+        posts_to(MdoType::CalculationRegister, "РегистрРасчета1"),
+        "document → calculation-register post edge"
+    );
+    assert!(
+        posts_to(MdoType::InformationRegister, "РегистрСведений2"),
+        "document → information-register post edge"
+    );
+    assert!(
+        posts_to(MdoType::AccountingRegister, "РегистрБухгалтерии1"),
+        "document → accounting-register post edge"
+    );
+    // Every edge is a register_records edge from a document to a register node — no other
+    // shapes, and never a non-register target.
+    assert!(
+        edges.iter().all(|e| {
+            e.kind == EdgeKind::RegisterRecords
+                && matches!(&e.from, GraphNode::Mdo { mdo_type, .. } if *mdo_type == MdoType::Document)
+                && matches!(&e.to, GraphNode::Mdo { mdo_type, .. } if matches!(
+                    mdo_type,
+                    MdoType::AccumulationRegister
+                        | MdoType::InformationRegister
+                        | MdoType::AccountingRegister
+                        | MdoType::CalculationRegister
+                ))
+        }),
+        "every emitted edge is a document → register register_records edge"
+    );
+}
+
+#[test]
+fn role_links_to_object_rights_and_rls_condition_object() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, EdgeProvenance, GraphNode};
+    use hir::graph_index::{project_workspace_role_edges, GraphBuildState};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("src/cf");
+    std::fs::create_dir_all(root.join("Catalogs")).unwrap();
+    std::fs::create_dir_all(root.join("Roles/ТестоваяРоль/Ext")).unwrap();
+    std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+
+    let catalog = |name: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="00000000-0000-0000-0000-0000000000{:02}">
+        <Properties><Name>{name}</Name></Properties>
+    </Catalog>
+</MetaDataObject>"#,
+            name.len()
+        )
+    };
+    std::fs::write(root.join("Catalogs/Контрагенты.xml"), catalog("Контрагенты")).unwrap();
+    std::fs::write(root.join("Catalogs/Организации.xml"), catalog("Организации")).unwrap();
+
+    std::fs::write(
+        root.join("Roles/ТестоваяРоль.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Role uuid="00000000-0000-0000-0000-0000000000aa">
+        <Properties><Name>ТестоваяРоль</Name></Properties>
+    </Role>
+</MetaDataObject>"#,
+    )
+    .unwrap();
+    // Direct read right on Контрагенты, restricted by an RLS condition that names Организации
+    // only inside its subquery — so Организации is reachable solely through the RLS text.
+    std::fs::write(
+        root.join("Roles/ТестоваяРоль/Ext/Rights.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Rights xmlns="http://v8.1c.ru/8.2/roles" version="2.10">
+    <setForNewObjects>false</setForNewObjects>
+    <object>
+        <name>Catalog.Контрагенты</name>
+        <right>
+            <name>Read</name>
+            <value>true</value>
+            <restrictionByCondition>
+                <condition>Контрагенты.Ссылка В (ВЫБРАТЬ Ссылка ИЗ Справочник.Организации)</condition>
+            </restrictionByCondition>
+        </right>
+    </object>
+</Rights>"#,
+    )
+    .unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.clone())]);
+    let file_id = FileId(0);
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(root.join("X.bsl").to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(file_id, "Процедура Х() КонецПроцедуры");
+
+    let mut state = GraphBuildState::new();
+    let edges = project_workspace_role_edges(&db, file_id, &mut state);
+
+    let role_edge = |to_name: &str, prov: EdgeProvenance| {
+        edges.iter().any(|e| {
+            e.kind == EdgeKind::RoleReference
+                && e.provenance == prov
+                && matches!(&e.from, GraphNode::Mdo { mdo_type, object_name }
+                    if *mdo_type == MdoType::Role && object_name.as_str() == "ТестоваяРоль")
+                && matches!(&e.to, GraphNode::Mdo { mdo_type, object_name }
+                    if *mdo_type == MdoType::Catalog && object_name.as_str() == to_name)
+        })
+    };
+    assert!(
+        role_edge("Контрагенты", EdgeProvenance::Resolved),
+        "direct object-rights edge role → Контрагенты is `resolved`"
+    );
+    assert!(
+        role_edge("Организации", EdgeProvenance::Inferred),
+        "RLS condition object role → Организации is `inferred` (parsed from the restriction text)"
+    );
+}
+
+#[test]
+fn event_subscription_with_missing_handler_yields_no_edge() {
+    use hir::call_graph::EdgeKind;
+    use hir::graph_index::{project_workspace_subscription_edges, GraphBuildState, GraphIndex};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("src/cf");
+    std::fs::create_dir_all(root.join("EventSubscriptions")).unwrap();
+    std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(
+        root.join("EventSubscriptions/Сирота.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <EventSubscription uuid="00000000-0000-0000-0000-000000000011">
+        <Properties>
+            <Name>Сирота</Name>
+            <Event>OnWrite</Event>
+            <Handler>CommonModule.ОбщийМодуль.НетТакого</Handler>
+        </Properties>
+    </EventSubscription>
+</MetaDataObject>"#,
+    )
+    .unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.clone())]);
+
+    let file_id = FileId(0);
+    let file_path = root.join("CommonModules/ОбщийМодуль/Ext/Module.bsl");
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(file_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    // Handler module exists but the named method does not → no edge.
+    db.set_file_text(file_id, "Процедура Другой() Экспорт\nКонецПроцедуры");
+
+    let modules = [ModuleId::new(file_id)];
+    let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+    let mut index = GraphIndex::new();
+    index.add_batch(&pool, &db, &modules);
+
+    let mut state = GraphBuildState::new();
+    let edges = project_workspace_subscription_edges(&db, file_id, &index, &mut state);
+    assert!(
+        !edges.iter().any(|e| e.kind == EdgeKind::EventSubscriptionRef),
+        "an unresolved handler must not produce an edge"
+    );
+}
+
+/// Proof of the weaving inference fallback: a `&Вместо` interceptor in an extension
+/// module calls a base-module function `БазХелпер` (which returns 1) and assigns its
+/// result. Inferred via `infer_weaving` the call resolves through the base sibling
+/// fallback, so the assigned variable types as Число; standalone inference of the same
+/// extension module — which has no base sibling in scope — cannot resolve the call, so the
+/// variable stays untyped. The difference proves the base fallback is what resolves it.
+#[test]
+fn infer_weaving_resolves_base_sibling() {
+    use crate::weaving_target;
+    use hir::HirDatabase;
+
+    let temp = tempfile::tempdir().unwrap();
+    let main_root = temp.path().join("src/cf");
+    let ext_root = temp.path().join("src/cfe/X");
+    std::fs::create_dir_all(&main_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![
+        (None, main_root.clone()),
+        (Some("X".to_string()), ext_root.clone()),
+    ]);
+
+    let main_file = FileId(0);
+    let ext_file = FileId(1);
+    let mut file_set = FileSet::new();
+    let main_path = main_root.join("CommonModules/М/Ext/Module.bsl");
+    let ext_path = ext_root.join("CommonModules/М/Ext/Module.bsl");
+    file_set.insert(main_file, VfsPath::new(main_path.to_string_lossy().as_ref()));
+    file_set.insert(ext_file, VfsPath::new(ext_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(main_file, SourceRootId(0));
+    db.set_file_source_root(ext_file, SourceRootId(0));
+
+    db.set_file_text(main_file, "Функция БазХелпер() Экспорт\n\tВозврат 1;\nКонецФункции");
+    db.set_file_text(
+        ext_file,
+        "&Вместо(\"М\")\n\
+         Процедура Расш_М()\n\
+         \tЗначение = БазХелпер();\n\
+         КонецПроцедуры",
+    );
+
+    use bsl_types::builders::Builders;
+    use stdx::case::CaseExt;
+    let number = db.number(None, None);
+    let key = "Значение".fold_lower();
+
+    // Standalone: the extension module alone has no `БазХелпер` sibling, so the call does
+    // not resolve and `Значение` stays untyped.
+    let standalone = HirDatabase::infer(&db, ext_file);
+    assert!(
+        !standalone.var_types.contains_key(&key),
+        "baseline: standalone inference cannot resolve the base call, so `Значение` is \
+         untyped; var_types = {:?}",
+        standalone.var_types.keys().collect::<Vec<_>>()
+    );
+
+    // Weaving: the base module is a same-module sibling fallback → `БазХелпер()` resolves
+    // and `Значение` types as Число (the base function returns 1).
+    let wid = weaving_target(&db, ext_file).expect("ext module pairs to a base");
+    let woven = hir::infer_weaving(&db, wid);
+    assert_eq!(
+        woven.var_types.get(&key).copied(),
+        Some(number),
+        "weaving inference must resolve the base function `БазХелпер()` via the base \
+         fallback and type `Значение` as Число; var_types = {:?}",
+        woven.var_types.keys().collect::<Vec<_>>()
+    );
+}
+
+/// Proof of `ПродолжитьВызов` return typing under weaving: a `&Вместо("М")` interceptor in an
+/// extension module calls `ПродолжитьВызов()` — which re-enters the original base function `М`
+/// (returns 1) — and assigns its result. Inferred via `infer_weaving` the call types as the base
+/// method's return, so the assigned variable types as Число. Without the `&Вместо` proceed
+/// wiring `ПродолжитьВызов` would carry only the platform global's generic (non-Число) return.
+#[test]
+fn infer_weaving_types_proceed_with_call_return() {
+    use crate::weaving_target;
+
+    let temp = tempfile::tempdir().unwrap();
+    let main_root = temp.path().join("src/cf");
+    let ext_root = temp.path().join("src/cfe/X");
+    std::fs::create_dir_all(&main_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![
+        (None, main_root.clone()),
+        (Some("X".to_string()), ext_root.clone()),
+    ]);
+
+    let main_file = FileId(0);
+    let ext_file = FileId(1);
+    let mut file_set = FileSet::new();
+    let main_path = main_root.join("CommonModules/М/Ext/Module.bsl");
+    let ext_path = ext_root.join("CommonModules/М/Ext/Module.bsl");
+    file_set.insert(main_file, VfsPath::new(main_path.to_string_lossy().as_ref()));
+    file_set.insert(ext_file, VfsPath::new(ext_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(main_file, SourceRootId(0));
+    db.set_file_source_root(ext_file, SourceRootId(0));
+
+    db.set_file_text(main_file, "Функция М() Экспорт\n\tВозврат 1;\nКонецФункции");
+    db.set_file_text(
+        ext_file,
+        "&Вместо(\"М\")\n\
+         Функция Расш_М()\n\
+         \tРез = ПродолжитьВызов();\n\
+         \tВозврат Рез;\n\
+         КонецФункции",
+    );
+
+    use bsl_types::builders::Builders;
+    use stdx::case::CaseExt;
+    let number = db.number(None, None);
+    let key = "Рез".fold_lower();
+
+    let wid = weaving_target(&db, ext_file).expect("ext module pairs to a base");
+    let woven = hir::infer_weaving(&db, wid);
+    assert_eq!(
+        woven.var_types.get(&key).copied(),
+        Some(number),
+        "weaving inference must type `ПродолжитьВызов()` in a &Вместо interceptor as the base \
+         method `М`'s return (Число); var_types = {:?}",
+        woven.var_types.keys().collect::<Vec<_>>()
+    );
+}
+
+/// A base-configuration file has no base counterpart to pair against, so `weaving_target`
+/// returns `None` (the base does not weave onto itself).
+#[test]
+fn weaving_target_none_for_base_file() {
+    use crate::weaving_target;
+
+    let temp = tempfile::tempdir().unwrap();
+    let main_root = temp.path().join("src/cf");
+    let ext_root = temp.path().join("src/cfe/X");
+    std::fs::create_dir_all(&main_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![
+        (None, main_root.clone()),
+        (Some("X".to_string()), ext_root.clone()),
+    ]);
+
+    let main_file = FileId(0);
+    let mut file_set = FileSet::new();
+    let main_path = main_root.join("CommonModules/М/Ext/Module.bsl");
+    file_set.insert(main_file, VfsPath::new(main_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(main_file, SourceRootId(0));
+    db.set_file_text(main_file, "Функция БазХелпер() Экспорт\n\tВозврат 1;\nКонецФункции");
+
+    assert!(
+        weaving_target(&db, main_file).is_none(),
+        "a base-configuration file has no base counterpart to weave onto"
+    );
+}

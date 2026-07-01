@@ -1,0 +1,20 @@
+[package]
+name = "parser"
+version.workspace = true
+edition.workspace = true
+license = "LGPL-3.0-or-later"
+rust-version.workspace = true
+
+[dependencies]
+lexer.workspace = true
+parser-error.workspace = true
+smallvec.workspace = true
+stdx.workspace = true
+syntax.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+expect-test.workspace = true
+tracing-subscriber.workspace = true
+walkdir.workspace = true
+rayon.workspace = true

@@ -1,0 +1,82 @@
+# Доменная модель
+
+## Основные сущности
+
+### Corpus
+
+Логический поисковый домен. В проекте ключевые корпуса такие:
+
+- `reference` — справка платформы и связанная документация;
+- `workspace-code` — код рабочей конфигурации.
+
+### Snapshot
+
+Неизменяемое опубликованное состояние одного корпуса.
+
+Свойства snapshot:
+
+- идентифицируется через `snapshot_id`;
+- принадлежит одному `corpus`;
+- может быть связан с `branch`, `commit` и `parent_snapshot_id`;
+- не меняется после публикации.
+
+### Branch head
+
+Текущий выбранный snapshot для ветки. Это уже **изменяемая** ссылка, в отличие
+от самого snapshot.
+
+### File object
+
+Дедуплицированное файловое содержимое, которое может переиспользоваться между
+разными snapshot'ами.
+
+### Snapshot file
+
+Привязка логического пути внутри snapshot к конкретному file object.
+
+### Chunk / item
+
+Поисковая единица, получаемая из file object. Для кода это обычно заголовок
+модуля, процедура или функция; для `reference` — тип, метод или элемент
+документации.
+
+### Embedding payload
+
+Семантическое представление item/chunk. Хранится отдельно, чтобы можно было
+переиспользовать его между snapshot'ами при неизменном содержимом.
+
+### Baseline selection
+
+Runtime-решение, которое выбирает shared snapshot для текущей ветки рабочей
+копии.
+
+Примеры:
+
+- `vendor` -> baseline `vendor`;
+- `develop` -> baseline `develop`;
+- `feature/*` -> baseline `develop`.
+
+### Local overlay delta
+
+Локальная дельта относительно выбранного baseline. В неё входят:
+
+- новые файлы;
+- изменённые файлы;
+- удалённые файлы.
+
+### Logical workspace view
+
+Итоговое логическое представление поиска:
+
+```text
+logical workspace view = selected baseline snapshot + local overlay delta
+```
+
+Это и есть основная runtime-абстракция для workspace search.
+
+## Инварианты модели
+
+- snapshot immutable;
+- branch head mutable;
+- file content переиспользуется между snapshot'ами;
+- overlay не меняет shared baseline, а только скрывает/замещает его на уровне runtime.

@@ -1,0 +1,1214 @@
+mod definition;
+pub mod name_classify;
+mod semantic_symbol;
+pub mod type_facade;
+
+pub use bsl_types::intern::TypeKernelDb;
+pub use bsl_types::kind::{TypeId, TypeKind};
+pub use definition::{Definition, ReferenceScope};
+pub use hir_ty::method_lookup::platform_type_key_id;
+pub use hir_ty::resolve_platform_global_property_type;
+pub use hir_ty::this_object::coerce_to_metadata_ref_id;
+pub use hir_ty::TyLoweringContext;
+pub use hir_ty::{is_form_items_collection_ty, FORM_ITEMS_TYPE_EN, FORM_ITEMS_TYPE_RU};
+pub use hir_ty::{PlatformMethodHandle, PlatformMethodOrigin};
+pub use name_classify::{classify_token, NameClass};
+pub use semantic_symbol::{
+    SemanticSymbol, SemanticSymbolKey, SemanticSymbolKind, SymbolDeclaration,
+};
+pub use type_facade::{
+    kernel_type_label, module_implicit_field_names, module_implicit_fields, Field, HirFieldOrigin,
+    Type,
+};
+
+pub use hir_def::{all_sdbl_in_file_query, sdbl_hir_for_file_query, SdblHirEntries, SdblInFile};
+pub use hir_def::{
+    BindingId, DefWithBodyId, ExprId, IdConversion, ModuleMetadata, Name, PathResolution, StmtId,
+};
+pub use hir_def::{ExecutionContext, QualifiedName};
+pub use hir_def::{MethodId, ModuleData, ModuleId, VariableId};
+pub use hir_def::{RedundantAccessKind, SdblExprId};
+
+pub use hir_def::body::{
+    DeprecatedKind8312, ExistingBindingKind, ExternalRef, MagicNumberContext, ManagerType,
+};
+pub use hir_def::{Body, BodyDiagnostic, BodySourceMap, ModuleBodies};
+
+pub use hir_def::hir::{
+    BinaryOp, Expr, ExprIdx, HirPreBranch, HirPreBranchKind, IfStmt, Literal, Stmt, StmtIdx,
+    UnaryOp,
+};
+
+pub use hir_def::item_tree::{Annotation, AnnotationKind, Function, ModItem, Param, Procedure};
+
+pub use hir_def::is_bsl_source;
+pub use hir_def::module_structure;
+pub use hir_def::region_tree::{RegionIdx, RegionTree};
+pub use hir_def::symbol_tree::MethodSymbol;
+pub use hir_def::{
+    module_key_for_path, parse_form_module_path, ConditionalTree, FormKey, ItemTree, ModuleIndex,
+    ModuleKey, SymbolTree, WorkspaceSymbols,
+};
+
+pub use hir_def::resolver::{AssignmentResolution, Resolver};
+pub use hir_def::scope::{ExprScopes, ScopeDef};
+pub use hir_def::DefDatabase;
+
+pub use hir_def::call_graph;
+pub use hir_def::call_graph::{
+    EdgeProvenance, GraphNode, ModuleCallSummary, NotifyTarget, ResolvedCallEdge,
+    ResolvedModuleSummary, ResolvedTarget, WorkspaceCallEdge, WorkspaceCallGraph,
+};
+pub use hir_def::docs::{
+    is_dotted_type_reference, MethodDocs, ParameterDoc, TypeDoc, VariableDocs,
+};
+pub use hir_def::graph_index;
+pub use hir_def::{
+    method_outbound_facts, resolved_module_summary_query, workspace_call_graph_query, ManagerRef,
+    MethodOutboundFacts,
+};
+
+pub use hir_def::catch_class;
+pub use hir_def::metrics;
+
+pub mod cfg {
+    pub use ::cfg::{
+        cyclomatic_complexity, BasicBlockVertex, CfgBuilder, CfgEdgeType, CfgVertex,
+        ConditionalVertex, ControlFlowGraph, ForEachLoopVertex, ForLoopVertex, LabelVertex,
+        ModuleCfgs, NodeIndex, PreprocConditionVertex, TryExceptVertex, WhileLoopVertex,
+    };
+}
+
+pub mod dataflow {
+    pub use ::dataflow::{DataflowResult, DataflowSolver, Direction, DEFAULT_MAX_ITERATIONS};
+
+    pub mod liveness {
+        pub use ::dataflow::liveness::{
+            liveness_analysis_direct, Liveness, LivenessTransfer, ModuleLiveness, VariableIndex,
+        };
+    }
+
+    pub mod path_terminates {
+        pub use ::dataflow::path_terminates::{
+            analyze_path_terminates, analyze_path_terminates_default, MayFallthrough,
+            ModulePathTerminates, PathTerminatesConfig, PathTerminatesResult,
+            PathTerminatesTransfer,
+        };
+    }
+
+    pub mod reaching_defs {
+        pub use ::dataflow::reaching_defs::{
+            DefSite, Definition, DefinitionIndex, ModuleReachingDefs, ReachingDefs,
+            ReachingDefsResult, ReachingDefsTransfer,
+        };
+    }
+
+    pub mod temp_resource {
+        pub use ::dataflow::temp_resource::{
+            analyze_open_resources, OpenResourcesResult, OpenSet, ResourceEvent, ResourceProvider,
+        };
+    }
+
+    pub mod effect_summary {
+        pub use ::dataflow::effect_summary::{analyze_method_effects, CalleeKey, EffectSummary};
+    }
+
+    pub mod security_state {
+        pub use ::dataflow::security_state::{
+            analyze, open_events, Category, OpenEvent, PrivilegeCounter, SaturatingCount,
+            SecurityCounters, SecurityModeState, SecurityStateProvider, K_MAX,
+        };
+    }
+
+    pub mod guard_predicates {
+        pub use ::dataflow::guard_predicates::{
+            default_registry, is_stmt_guarded, GuardPredicate, GuardRegistry, GuardSemantics,
+        };
+    }
+}
+
+pub use hir_def::compute_execution_context;
+pub use hir_def::name_usage_index::{
+    normalize_name as normalize_usage_name, FileNameUsage, SourceRootNameUsage,
+};
+pub use hir_def::region_tree::lower_regions;
+pub use hir_def::resolver::Resolution;
+pub use hir_def::workspace_index::WorkspaceIndex;
+pub use hir_def::MethodIdInput;
+
+pub use hir_def::{
+    conditional_tree_query, file_dependencies_query, file_external_refs_query,
+    file_name_usage_query, item_tree_query, method_body_query, method_body_with_source_map_query,
+    module_bodies_query, module_call_summary_query, module_data_query, module_index_query,
+    region_tree_query, source_root_name_usage_query, symbol_tree_query, workspace_index_query,
+    workspace_symbols_query,
+};
+
+pub use bsl_config::VisibleConfig;
+pub use bsl_types::facet::{FormBindingFacet, FormBindingTargetFacet, MdoRefFacet};
+pub use hir_def::effective_module::{
+    effective_module_text, item_tree_effective, module_bodies_effective, parse_effective,
+    symbol_tree_effective, EffectiveModule, EffectiveModuleId,
+};
+pub use hir_def::extension_merge::{
+    extract_change_and_validate, pair_base_module_path, unquote_bsl_string, Origin, Segment,
+};
+pub use hir_def::weaving::{
+    interception_applicable, interceptor_target, signature_mismatch, Interception,
+    InterceptionKind, SignatureMismatch, WeavingModuleId,
+};
+pub use hir_def::ConfigsDatabase;
+pub use hir_ty::arg_diagnostics::arg_diagnostics_query;
+pub use hir_ty::db::HirDatabase;
+pub use hir_ty::form_self::{is_form_self_property_name, FORM_TYPE_NAME};
+pub use hir_ty::infer::{
+    infer_effective, infer_module_code_query, infer_owner, infer_query, infer_weaving,
+    type_of_expr_query,
+};
+pub use hir_ty::method_graph::{infer_method_query, method_return_type_query};
+pub use hir_ty::method_resolution::{resolve_qualified_call, MethodResolution};
+pub use hir_ty::narrow::{narrow_or_base, narrow_query, narrowed_type_at, NarrowState};
+pub use hir_ty::proc_signature;
+pub use hir_ty::{
+    form_control_platform_type_chain, form_control_platform_type_name, form_element_kind_label,
+    form_element_kind_sort_band, BodyInferenceResult, CallArgBinding, FormElementKind,
+    InferOwnerResult, InferenceContext, InferenceDiagnostic, InferenceResult, MetadataKind,
+    ModuleCodeInferenceResult, ParamsShape, UnresolvedMethodKind,
+};
+
+pub use bsl_types::builders::Builders;
+pub use bsl_types::facet::FormDataFacet;
+use syntax::{ast::AstNode, TextRange, TextSize};
+use vfs::FileId;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Module<'db, DB> {
+    db: &'db DB,
+    id: ModuleId,
+}
+
+impl<'db, DB: DefDatabase> Module<'db, DB> {
+    pub(crate) fn new(db: &'db DB, id: ModuleId) -> Self {
+        Self { db, id }
+    }
+
+    pub fn id(&self) -> ModuleId {
+        self.id
+    }
+
+    pub fn procedures(&self) -> Vec<Method<'db, DB>> {
+        let data = self.db.module_data(self.id);
+        data.procedures.iter().map(|&id| Method::new(self.db, id)).collect()
+    }
+
+    pub fn functions(&self) -> Vec<Method<'db, DB>> {
+        let data = self.db.module_data(self.id);
+        data.functions.iter().map(|&id| Method::new(self.db, id)).collect()
+    }
+
+    pub fn variables(&self) -> Vec<Variable<'db, DB>> {
+        let data = self.db.module_data(self.id);
+        data.variables.iter().map(|&id| Variable::new(self.db, id)).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Method<'db, DB> {
+    db: &'db DB,
+    id: MethodId,
+}
+
+pub(crate) struct MethodInfo {
+    pub(crate) name: Name,
+    pub(crate) is_export: bool,
+    pub(crate) is_function: bool,
+    pub(crate) source_range: TextRange,
+    pub(crate) name_range: TextRange,
+    pub(crate) sig_end: TextSize,
+}
+
+pub(crate) fn get_method_info(id: &MethodId, db: &dyn DefDatabase) -> Option<MethodInfo> {
+    let tree = db.item_tree(id.module.file_id);
+    let item = tree.top_level_items().get(id.local_id as usize)?;
+    match item {
+        hir_def::item_tree::ModItem::Procedure(proc_idx) => {
+            let proc = tree.procedure(*proc_idx);
+            Some(MethodInfo {
+                name: proc.name.clone(),
+                is_export: proc.is_export,
+                is_function: false,
+                source_range: proc.source_range,
+                name_range: proc.name_range,
+                sig_end: proc.sig_end,
+            })
+        }
+        hir_def::item_tree::ModItem::Function(func_idx) => {
+            let func = tree.function(*func_idx);
+            Some(MethodInfo {
+                name: func.name.clone(),
+                is_export: func.is_export,
+                is_function: true,
+                source_range: func.source_range,
+                name_range: func.name_range,
+                sig_end: func.sig_end,
+            })
+        }
+        _ => None,
+    }
+}
+
+impl<'db, DB: DefDatabase> Method<'db, DB> {
+    pub fn new(db: &'db DB, id: MethodId) -> Self {
+        Self { db, id }
+    }
+
+    pub fn id(&self) -> MethodId {
+        self.id
+    }
+
+    fn method_info(&self) -> Option<MethodInfo> {
+        get_method_info(&self.id, self.db)
+    }
+
+    pub fn name(&self) -> Name {
+        self.method_info().map_or_else(Name::missing, |i| i.name)
+    }
+
+    pub fn is_export(&self) -> bool {
+        self.method_info().is_some_and(|i| i.is_export)
+    }
+
+    pub fn is_function(&self) -> bool {
+        self.method_info().is_some_and(|i| i.is_function)
+    }
+
+    pub fn source_range(&self) -> Option<TextRange> {
+        self.method_info().map(|i| i.source_range)
+    }
+
+    pub fn name_range(&self) -> Option<TextRange> {
+        self.method_info().map(|i| i.name_range)
+    }
+
+    /// End of the declaration header (closing `)` or export keyword) — the end of
+    /// the full, possibly multi-line, signature that starts at [`name_range`](Self::name_range).
+    pub fn sig_end(&self) -> Option<TextSize> {
+        self.method_info().map(|i| i.sig_end)
+    }
+
+    pub fn docs(&self) -> Option<std::sync::Arc<hir_def::docs::MethodDocs>> {
+        self.db.method_docs(self.id)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Variable<'db, DB> {
+    db: &'db DB,
+    id: VariableId,
+}
+
+pub(crate) struct VariableInfo {
+    pub(crate) name: Name,
+    pub(crate) is_export: bool,
+    pub(crate) source_range: TextRange,
+}
+
+pub(crate) fn get_variable_info(id: &VariableId, db: &dyn DefDatabase) -> Option<VariableInfo> {
+    let tree = db.item_tree(id.module.file_id);
+    let item = tree.top_level_items().get(id.local_id as usize)?;
+    if let hir_def::item_tree::ModItem::Variable(var_idx) = item {
+        let var = tree.variable(*var_idx);
+        Some(VariableInfo {
+            name: var.name.clone(),
+            is_export: var.is_export,
+            source_range: var.source_range,
+        })
+    } else {
+        None
+    }
+}
+
+impl<'db, DB: DefDatabase> Variable<'db, DB> {
+    pub(crate) fn new(db: &'db DB, id: VariableId) -> Self {
+        Self { db, id }
+    }
+
+    pub fn id(&self) -> VariableId {
+        self.id
+    }
+
+    fn variable_info(&self) -> Option<VariableInfo> {
+        get_variable_info(&self.id, self.db)
+    }
+
+    pub fn name(&self) -> Name {
+        self.variable_info().map_or_else(Name::missing, |i| i.name)
+    }
+
+    pub fn is_export(&self) -> bool {
+        self.variable_info().is_some_and(|i| i.is_export)
+    }
+
+    pub fn source_range(&self) -> Option<TextRange> {
+        self.variable_info().map(|i| i.source_range)
+    }
+}
+
+#[derive(Debug)]
+pub struct Semantics<'db, DB> {
+    db: &'db DB,
+}
+
+impl<'db, DB: ConfigsDatabase + base_db::RootQueryDb> Semantics<'db, DB> {
+    pub fn new(db: &'db DB) -> Self {
+        Self { db }
+    }
+
+    pub fn form(&self, file_id: FileId) -> Option<std::sync::Arc<bsl_metadata::Form>> {
+        let module_id = ModuleId::new(file_id);
+        self.db.module_metadata(module_id).form.clone()
+    }
+
+    pub fn classify_at(&self, file_id: FileId, offset: syntax::TextSize) -> NameClass {
+        let parse = self.db.parse(file_id);
+        let root = parse.syntax_node();
+        match root.token_at_offset(offset).right_biased() {
+            Some(token) => classify_token(&token),
+            None => NameClass::Other,
+        }
+    }
+
+    pub fn module_from_file(&self, file_id: vfs::FileId) -> Module<'db, DB> {
+        let module_id = ModuleId::new(file_id);
+        Module::new(self.db, module_id)
+    }
+
+    pub fn find_method(&self, file_id: vfs::FileId, name: &str) -> Option<Method<'db, DB>> {
+        let module = self.module_from_file(file_id);
+        let search_name = Name::new(name);
+
+        module
+            .procedures()
+            .into_iter()
+            .chain(module.functions())
+            .find(|method| method.name().eq_ignore_case(&search_name))
+    }
+
+    pub fn resolve_name_to_definition(
+        &self,
+        file_id: FileId,
+        token: &syntax::SyntaxToken,
+    ) -> Option<crate::definition::Definition> {
+        use crate::definition::Definition;
+
+        let _span = tracing::info_span!("resolve_name_to_definition").entered();
+
+        if token.kind() != syntax::SyntaxKind::IDENT && field_name_receiver(token).is_none() {
+            return None;
+        }
+
+        let token_text = token.text();
+        let name = Name::new(token_text);
+
+        if let Some(def) = self.try_resolve_qualified_name_for_token(file_id, token) {
+            tracing::debug!(?def, "resolved as qualified name");
+            return Some(def);
+        }
+
+        if field_name_receiver(token).is_some() {
+            tracing::debug!("skipping free-name resolution: token is field-name in FIELD_EXPR");
+            return None;
+        }
+
+        let module_id = ModuleId::new(file_id);
+        let resolver = hir_def::resolver::Resolver::for_module(module_id);
+
+        // A global common module export extends the global context and so shadows a
+        // same-named platform global. Resolved before builtins to keep Local → Module →
+        // Global-CM → Platform consistent with name inference and signature help; the helper
+        // gates on nearer scopes (local/parameter, same-module method/variable) missing.
+        if let Some(def) = self.global_export_definition(file_id, token) {
+            tracing::debug!(?def, "resolved as global common module export");
+            return Some(def);
+        }
+
+        if let Some(def) = self.try_resolve_builtin(token_text) {
+            tracing::debug!(?def, "resolved as builtin");
+            return Some(def);
+        }
+
+        if let Some(def) = self.resolve_local_to_definition(file_id, token) {
+            tracing::debug!(?def, "resolved as local symbol");
+            return Some(def);
+        }
+
+        if bsl_metadata::MdoType::is_plural_form(token_text) {
+            if let Some(mdo_type) = bsl_metadata::MdoType::from_plural(token_text) {
+                tracing::debug!(?mdo_type, "resolved as MDO collection");
+                return Some(Definition::MdoCollectionType(mdo_type));
+            }
+        }
+
+        if let Some(method_id) = resolver.resolve_module_method(self.db, &name) {
+            tracing::debug!(?method_id, "resolved as module method");
+            return Some(Definition::Method(method_id));
+        }
+
+        if let Some(var_id) = resolver.resolve_module_variable(self.db, &name) {
+            tracing::debug!(?var_id, "resolved as module variable");
+            return Some(Definition::Variable(var_id));
+        }
+
+        tracing::debug!("unresolved identifier: {}", token_text);
+        None
+    }
+
+    /// Resolve a bare identifier to an exported method of a GLOBAL common module — callable
+    /// unqualified because a global common module extends the global context. Returns `None`
+    /// when a nearer scope owns the name (a local/parameter, or a same-module method or
+    /// variable), so the global context only fills the gap below module scope. Shared by the
+    /// free-name and definition resolvers so goto/hover/refs and inference agree on precedence.
+    pub(crate) fn global_export_definition(
+        &self,
+        file_id: FileId,
+        token: &syntax::SyntaxToken,
+    ) -> Option<crate::definition::Definition> {
+        let name = Name::new(token.text());
+        let module_id = ModuleId::new(file_id);
+        let resolver = hir_def::resolver::Resolver::for_module(module_id);
+
+        let shadowed = self.resolve_local_to_definition(file_id, token).is_some()
+            || resolver.resolve_module_method(self.db, &name).is_some()
+            || resolver.resolve_module_variable(self.db, &name).is_some();
+        if shadowed {
+            return None;
+        }
+
+        hir_def::resolver::Resolver::with_workspace_scope(module_id)
+            .global_common_module_exports(self.db)
+            .into_iter()
+            .find(|(_, method_name, _)| method_name.eq_ignore_case(&name))
+            .map(|(_, _, method_id)| crate::definition::Definition::Method(method_id))
+    }
+
+    fn try_resolve_qualified_name_for_token(
+        &self,
+        file_id: FileId,
+        token: &syntax::SyntaxToken,
+    ) -> Option<crate::definition::Definition> {
+        use crate::definition::Definition;
+
+        let parent = token.parent()?;
+
+        for ancestor in parent.ancestors() {
+            if let Some(field_expr) = syntax::ast::FieldExpr::cast(ancestor.clone()) {
+                let qualified_name = match self.extract_qualified_name_from_field_expr(field_expr) {
+                    Some(qn) => qn,
+                    None => continue,
+                };
+                tracing::debug!(?qualified_name, "extracted qualified name from field expr");
+
+                let module_id = ModuleId::new(file_id);
+                let resolver = hir_def::resolver::Resolver::with_workspace_scope(module_id);
+                let resolution = resolver.resolve_path(self.db, &qualified_name);
+
+                tracing::debug!(?resolution, "resolved path");
+
+                return match resolution {
+                    PathResolution::Method(method_id) => Some(Definition::Method(method_id)),
+                    PathResolution::Variable(var_id) => Some(Definition::Variable(var_id)),
+                    PathResolution::Builtin(name) => Some(Definition::BuiltinFunction(name)),
+                    PathResolution::Unresolved(_) => None,
+                };
+            }
+
+            match ancestor.kind() {
+                syntax::SyntaxKind::STMT_LIST
+                | syntax::SyntaxKind::SOURCE_FILE
+                | syntax::SyntaxKind::PROCEDURE_DEF
+                | syntax::SyntaxKind::FUNCTION_DEF => break,
+                _ => {}
+            }
+        }
+
+        None
+    }
+
+    fn resolve_local_to_definition(
+        &self,
+        file_id: FileId,
+        token: &syntax::SyntaxToken,
+    ) -> Option<crate::definition::Definition> {
+        use crate::definition::Definition;
+        use hir_def::scope::{ExprScopes, ScopeDef};
+
+        let _span = tracing::debug_span!("resolve_local_to_definition").entered();
+
+        let name = Name::new(token.text());
+        let module_id = ModuleId::new(file_id);
+
+        let mut node = token.parent()?;
+        loop {
+            let (scopes, method_range) =
+                if let Some(proc_def) = syntax::ast::ProcedureDef::cast(node.clone()) {
+                    (ExprScopes::from_procedure(&proc_def), proc_def.syntax().text_range())
+                } else if let Some(func_def) = syntax::ast::FunctionDef::cast(node.clone()) {
+                    (ExprScopes::from_function(&func_def), func_def.syntax().text_range())
+                } else {
+                    node = node.parent()?;
+                    continue;
+                };
+
+            let root_scope = scopes.root_scope();
+            let scope_def = scopes.resolve_name(root_scope, &name)?;
+
+            let tree = self.db.item_tree(file_id);
+            for (idx, item) in tree.top_level_items().iter().enumerate() {
+                let (params, source_range) = match item {
+                    hir_def::item_tree::ModItem::Procedure(proc_idx) => {
+                        let p = tree.procedure(*proc_idx);
+                        (&p.params, p.source_range)
+                    }
+                    hir_def::item_tree::ModItem::Function(func_idx) => {
+                        let f = tree.function(*func_idx);
+                        (&f.params, f.source_range)
+                    }
+                    _ => continue,
+                };
+                if source_range != method_range {
+                    continue;
+                }
+                let method_id = MethodId { module: module_id, local_id: idx as u32 };
+                return Some(match scope_def {
+                    ScopeDef::Parameter => {
+                        let param_index =
+                            params.iter().position(|p| p.name.eq_ignore_case(&name)).unwrap_or(0)
+                                as u32;
+                        Definition::Parameter { method_id, param_name: name.clone(), param_index }
+                    }
+                    ScopeDef::LocalVariable => {
+                        Definition::Local { method_id, var_name: name.clone() }
+                    }
+                });
+            }
+            return None;
+        }
+    }
+
+    fn try_resolve_builtin(&self, name: &str) -> Option<crate::definition::Definition> {
+        if bsl_platform::PlatformDataInner::instance().get_global_function(name).is_some() {
+            return Some(Definition::BuiltinFunction(Name::new(name)));
+        }
+
+        None
+    }
+
+    fn extract_qualified_name_from_field_expr(
+        &self,
+        field_expr: syntax::ast::FieldExpr,
+    ) -> Option<QualifiedName> {
+        let mut segments = Vec::new();
+
+        let field_token = syntax::ast_utils::field_tail_name_token(field_expr.syntax())?;
+        segments.push(Name::new(field_token.text()));
+
+        let base = field_expr.syntax().children().next()?;
+        extract_segments_from_expr(&base, &mut segments)?;
+
+        segments.reverse();
+
+        Some(QualifiedName::from_segments(segments))
+    }
+}
+
+impl<'db, DB: HirDatabase + base_db::RootQueryDb> Semantics<'db, DB> {
+    pub fn type_of_expr(&self, file_id: FileId, node: &syntax::SyntaxNode) -> TypeId {
+        let module_id = ModuleId::new(file_id);
+        let module_bodies = self.db.module_bodies(module_id);
+        let range = node.text_range();
+
+        if let Some(result) = module_bodies.module_code_result() {
+            if let Some(expr_id) = result.source_map.expr_at_range(range) {
+                let owner = DefWithBodyId::ModuleCode;
+                let routed = infer_owner(self.db, file_id, owner);
+                let base_id = routed.type_id_of_expr(expr_id).unwrap_or_else(|| self.db.unknown());
+                return narrow_or_base(self.db, file_id, owner, &result.body, expr_id, base_id);
+            }
+        }
+
+        for (local_id, body, source_map) in module_bodies.method_bodies() {
+            if let Some(expr_id) = source_map.expr_at_range(range) {
+                let owner = DefWithBodyId::Method(local_id);
+                let routed = infer_owner(self.db, file_id, owner);
+                let base_id = routed.type_id_of_expr(expr_id).unwrap_or_else(|| self.db.unknown());
+                return narrow_or_base(self.db, file_id, owner, body, expr_id, base_id);
+            }
+        }
+
+        self.db.unknown()
+    }
+
+    pub fn type_of_binding_at(&self, file_id: FileId, range: TextRange) -> Option<TypeId> {
+        let module_id = ModuleId::new(file_id);
+        let module_bodies = self.db.module_bodies(module_id);
+
+        if let Some(result) = module_bodies.module_code_result() {
+            if let Some(binding_id) = result.source_map.binding_at_range(range) {
+                let routed = infer_owner(self.db, file_id, DefWithBodyId::ModuleCode);
+                return routed.type_id_of_binding(binding_id);
+            }
+        }
+
+        for (local_id, _body, source_map) in module_bodies.method_bodies() {
+            if let Some(binding_id) = source_map.binding_at_range(range) {
+                let routed = infer_owner(self.db, file_id, DefWithBodyId::Method(local_id));
+                return routed.type_id_of_binding(binding_id);
+            }
+        }
+
+        None
+    }
+
+    /// Expected type(s) at a completion position, used to boost candidates whose
+    /// type matches. Resolves the most specific context: a call argument, then an
+    /// assignment right-hand side, then a `Возврат` value. `Unknown` types are
+    /// dropped so a candidate is never boosted on a bogus expectation.
+    ///
+    /// When the cursor is syntactically inside a call argument list, only the
+    /// call-argument expectation is used (possibly empty) — assignment/return are
+    /// not consulted, so an unresolved callee never leaks the outer context into
+    /// its argument slot.
+    pub fn expected_types_at(&self, file_id: FileId, offset: TextSize) -> Vec<TypeId> {
+        let parse = self.db.parse(file_id);
+        let root = parse.syntax_node();
+
+        // Any argument list (call OR constructor) blocks the assignment/return
+        // fallthrough — an unresolved callee/constructor must not leak the outer
+        // expected type into its argument slot. `expected_arg_types_at` yields the
+        // real parameter types for resolved calls and empty for constructors.
+        let raw = if in_arg_list(&root, offset) {
+            self.expected_arg_types_at(file_id, offset)
+        } else if let Some(ty) = self.expected_assignment_type_at(file_id, offset) {
+            vec![ty]
+        } else if let Some(ty) = self.expected_return_type_at(file_id, offset) {
+            vec![ty]
+        } else {
+            Vec::new()
+        };
+
+        raw.into_iter()
+            .filter(|ty| !matches!(self.db.lookup_type(*ty), TypeKind::Unknown))
+            .collect()
+    }
+
+    /// Expected type of an assignment right-hand side = the type of the assignment
+    /// target. `None` unless the cursor sits past the `=` of an `ASSIGN_STMT`.
+    fn expected_assignment_type_at(&self, file_id: FileId, offset: TextSize) -> Option<TypeId> {
+        let parse = self.db.parse(file_id);
+        let root = parse.syntax_node();
+        let token = root.token_at_offset(offset).left_biased()?;
+        let assign =
+            token.parent_ancestors().find(|n| n.kind() == syntax::SyntaxKind::ASSIGN_STMT)?;
+        let eq = assign.children_with_tokens().find(|c| c.kind() == syntax::SyntaxKind::EQ)?;
+        if offset < eq.text_range().end() {
+            return None;
+        }
+        let target = assign.children().next()?;
+        Some(self.type_of_expr(file_id, &target))
+    }
+
+    /// Expected type of a `Возврат` value = the enclosing function's inferred
+    /// return type. `None` outside a `RETURN_STMT` or inside a procedure.
+    fn expected_return_type_at(&self, file_id: FileId, offset: TextSize) -> Option<TypeId> {
+        let parse = self.db.parse(file_id);
+        let root = parse.syntax_node();
+        let token = root.token_at_offset(offset).left_biased()?;
+        token.parent_ancestors().find(|n| n.kind() == syntax::SyntaxKind::RETURN_STMT)?;
+
+        let method_id = self.enclosing_method_id(file_id, offset)?;
+        if !Method::new(self.db, method_id).is_function() {
+            return None;
+        }
+        Some(method_return_type(self.db, method_id))
+    }
+
+    /// The `MethodId` of the procedure/function whose source range contains
+    /// `offset` (BSL has no nested methods, so at most one matches).
+    fn enclosing_method_id(&self, file_id: FileId, offset: TextSize) -> Option<MethodId> {
+        let tree = self.db.item_tree(file_id);
+        let module_id = ModuleId::new(file_id);
+        for (idx, item) in tree.top_level_items().iter().enumerate() {
+            let range = match item {
+                hir_def::item_tree::ModItem::Procedure(p) => tree.procedure(*p).source_range,
+                hir_def::item_tree::ModItem::Function(f) => tree.function(*f).source_range,
+                _ => continue,
+            };
+            if range.contains(offset) {
+                return Some(MethodId { module: module_id, local_id: idx as u32 });
+            }
+        }
+        None
+    }
+
+    /// Expected parameter type(s) at a call-argument completion position.
+    ///
+    /// Locates the innermost call argument list around `offset` and the active
+    /// argument index by counting commas (robust to the empty/trailing slot the
+    /// cursor sits in while typing, which has no lowered expression of its own),
+    /// maps the call to its recorded argument bindings, and returns the parameter
+    /// type(s) at that index. Several types are returned for overloaded calls — a
+    /// candidate is a match if assignable to any of them. Empty when the cursor is
+    /// not inside a resolvable call argument.
+    fn expected_arg_types_at(&self, file_id: FileId, offset: TextSize) -> Vec<TypeId> {
+        let parse = self.db.parse(file_id);
+        let Some((callee, active)) = call_arg_at_offset(&parse.syntax_node(), offset) else {
+            return Vec::new();
+        };
+        let callee_range = callee.text_range();
+
+        let module_id = ModuleId::new(file_id);
+        let module_bodies = self.db.module_bodies(module_id);
+
+        let mut found: Option<(DefWithBodyId, ExprId)> = None;
+        if let Some(result) = module_bodies.module_code_result() {
+            if let Some(expr_id) = result.source_map.expr_at_range(callee_range) {
+                found = Some((DefWithBodyId::ModuleCode, expr_id));
+            }
+        }
+        if found.is_none() {
+            for (local_id, _body, source_map) in module_bodies.method_bodies() {
+                if let Some(expr_id) = source_map.expr_at_range(callee_range) {
+                    found = Some((DefWithBodyId::Method(local_id), expr_id));
+                    break;
+                }
+            }
+        }
+        let Some((owner, callee_id)) = found else {
+            return Vec::new();
+        };
+
+        let routed = infer_owner(self.db, file_id, owner);
+        let Some(binding) = routed.call_arg_bindings().iter().find(|b| b.call_expr == callee_id)
+        else {
+            return Vec::new();
+        };
+
+        match &binding.params {
+            ParamsShape::Single(params) => params.get(active).copied().into_iter().collect(),
+            ParamsShape::Overloaded { overloads, .. } => {
+                overloads.iter().filter_map(|o| o.get(active).copied()).collect()
+            }
+        }
+    }
+
+    pub fn resolve_method_call_to_definition(
+        &self,
+        file_id: FileId,
+        token: &syntax::SyntaxToken,
+    ) -> Option<crate::definition::Definition> {
+        use crate::definition::Definition;
+
+        if !token.kind().is_name_token() {
+            return None;
+        }
+
+        let receiver_node = field_name_receiver(token)?;
+        let receiver_id = self.type_of_expr(file_id, &receiver_node);
+        if matches!(self.db.lookup_type(receiver_id), TypeKind::Unknown) {
+            return None;
+        }
+
+        let method_name = Name::new(token.text());
+        let resolution = hir_ty::resolve_method(self.db, receiver_id, &method_name)?;
+
+        Some(Definition::BuiltinMethodHandle { handle: resolution.handle, method_name })
+    }
+}
+
+/// True if a value of type `from` may be passed where `to` is expected.
+pub fn type_assignable<DB: HirDatabase>(db: &DB, from: TypeId, to: TypeId) -> bool {
+    hir_ty::is_assignable(db, from, to)
+}
+
+/// The inferred return type of a method (union of its `Возврат` expression types).
+pub fn method_return_type<DB: HirDatabase>(db: &DB, method_id: MethodId) -> TypeId {
+    method_return_type_query(db, MethodIdInput::new(db, method_id))
+}
+
+/// Whether `offset` sits inside any argument list — a call's or a constructor's
+/// (`NEW_EXPR`). Used to stop the assignment/return fallthrough so an unresolved
+/// callee never inherits the outer context's expected type in its argument slot.
+fn in_arg_list(root: &syntax::SyntaxNode, offset: TextSize) -> bool {
+    use syntax::{SyntaxKind, TokenAtOffset};
+
+    let token = match root.token_at_offset(offset) {
+        TokenAtOffset::None => return false,
+        TokenAtOffset::Single(t) => t,
+        TokenAtOffset::Between(left, right) => {
+            if left.parent_ancestors().any(|n| n.kind() == SyntaxKind::ARG_LIST) {
+                left
+            } else {
+                right
+            }
+        }
+    };
+    token.parent_ancestors().any(|n| n.kind() == SyntaxKind::ARG_LIST)
+}
+
+/// Find the innermost call argument list around `offset` and return the call's
+/// callee expression node plus the active (zero-based) argument index. The index
+/// is derived by counting commas before the cursor, so it is correct even when
+/// the cursor sits in an empty or trailing argument slot that has no expression.
+/// The callee node (not the whole call) is returned because argument bindings are
+/// keyed by the callee expression.
+fn call_arg_at_offset(
+    root: &syntax::SyntaxNode,
+    offset: TextSize,
+) -> Option<(syntax::SyntaxNode, usize)> {
+    use syntax::{SyntaxKind, TokenAtOffset};
+
+    let token = match root.token_at_offset(offset) {
+        TokenAtOffset::None => return None,
+        TokenAtOffset::Single(t) => t,
+        TokenAtOffset::Between(left, right) => {
+            if left.parent_ancestors().any(|n| n.kind() == SyntaxKind::ARG_LIST) {
+                left
+            } else {
+                right
+            }
+        }
+    };
+
+    let arg_list = token.parent_ancestors().find(|node| node.kind() == SyntaxKind::ARG_LIST)?;
+    let call_expr = arg_list.parent().filter(|p| p.kind() == SyntaxKind::CALL_EXPR)?;
+    let callee = call_expr.children().next()?;
+
+    let mut active = 0usize;
+    for child in arg_list.children_with_tokens() {
+        if child.text_range().start() >= offset {
+            break;
+        }
+        if child.kind() == SyntaxKind::COMMA {
+            active += 1;
+        }
+    }
+
+    Some((callee, active))
+}
+
+fn field_name_receiver(token: &syntax::SyntaxToken) -> Option<syntax::SyntaxNode> {
+    use syntax::SyntaxKind;
+
+    let parent = token.parent()?;
+    if parent.kind() != SyntaxKind::FIELD_EXPR {
+        return None;
+    }
+    let receiver = parent.children().next()?;
+    if receiver.text_range().contains_range(token.text_range()) {
+        return None;
+    }
+    Some(receiver)
+}
+
+fn extract_segments_from_expr(
+    expr_node: &syntax::SyntaxNode,
+    segments: &mut Vec<Name>,
+) -> Option<()> {
+    use syntax::SyntaxKind;
+
+    match expr_node.kind() {
+        SyntaxKind::FIELD_EXPR => {
+            let field_expr = syntax::ast::FieldExpr::cast(expr_node.clone())?;
+            let field_token = syntax::ast_utils::field_tail_name_token(field_expr.syntax())?;
+            segments.push(Name::new(field_token.text()));
+
+            let base = field_expr.syntax().children().next()?;
+            extract_segments_from_expr(&base, segments)
+        }
+        SyntaxKind::IDENT | SyntaxKind::EXPR => {
+            let name_token = expr_node
+                .children_with_tokens()
+                .filter_map(|it| it.into_token())
+                .find(|it| it.kind().is_name_token())?;
+            segments.push(Name::new(name_token.text()));
+            Some(())
+        }
+        _ => {
+            let name_token = expr_node
+                .children_with_tokens()
+                .filter_map(|it| it.into_token())
+                .find(|it| it.kind().is_name_token())?;
+            segments.push(Name::new(name_token.text()));
+            Some(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base_db::{SourceDatabase, SourceRoot, SourceRootId};
+    use ide_db::RootDatabaseImpl;
+    use vfs::{file_set::FileSet, FileId, VfsPath};
+
+    fn create_db_with_file(source: &str) -> (RootDatabaseImpl, FileId) {
+        let mut db = RootDatabaseImpl::default();
+        let file_id = FileId(0);
+
+        let mut file_set = FileSet::new();
+        file_set.insert(file_id, VfsPath::new("/test.bsl"));
+        let source_root = SourceRoot::new_local(file_set);
+        db.set_source_root(SourceRootId(0), source_root);
+        db.set_file_source_root(file_id, SourceRootId(0));
+
+        db.set_file_text(file_id, source);
+
+        (db, file_id)
+    }
+
+    #[test]
+    fn test_find_method_by_name() {
+        let source = r#"
+Процедура ПерваяПроцедура()
+КонецПроцедуры
+
+Функция ВтораяФункция() Экспорт
+КонецФункции
+        "#;
+
+        let (db, file_id) = create_db_with_file(source);
+        let sema = Semantics::new(&db);
+
+        let method = sema.find_method(file_id, "ПерваяПроцедура");
+        assert!(method.is_some());
+        let method = method.unwrap();
+        assert_eq!(method.name().as_str(), "ПерваяПроцедура");
+        assert!(!method.is_function());
+        assert!(!method.is_export());
+
+        let method = sema.find_method(file_id, "ВтораяФункция");
+        assert!(method.is_some());
+        let method = method.unwrap();
+        assert_eq!(method.name().as_str(), "ВтораяФункция");
+        assert!(method.is_function());
+        assert!(method.is_export());
+
+        let method = sema.find_method(file_id, "НесуществующаяФункция");
+        assert!(method.is_none());
+    }
+
+    #[test]
+    fn test_case_insensitive_search() {
+        let source = r#"
+Процедура МояПроцедура()
+КонецПроцедуры
+        "#;
+
+        let (db, file_id) = create_db_with_file(source);
+        let sema = Semantics::new(&db);
+
+        assert!(sema.find_method(file_id, "мояпроцедура").is_some());
+        assert!(sema.find_method(file_id, "МОЯПРОЦЕДУРА").is_some());
+        assert!(sema.find_method(file_id, "МоЯпРоЦеДуРа").is_some());
+    }
+
+    #[test]
+    fn test_list_all_procedures() {
+        let source = r#"
+Процедура Первая()
+КонецПроцедуры
+
+Процедура Вторая() Экспорт
+КонецПроцедуры
+
+Функция Третья()
+КонецФункции
+        "#;
+
+        let (db, file_id) = create_db_with_file(source);
+        let sema = Semantics::new(&db);
+        let module = sema.module_from_file(file_id);
+
+        let procedures = module.procedures();
+        assert_eq!(procedures.len(), 2);
+
+        let functions = module.functions();
+        assert_eq!(functions.len(), 1);
+
+        assert_eq!(procedures[0].name().as_str(), "Первая");
+        assert!(!procedures[0].is_export());
+
+        assert_eq!(procedures[1].name().as_str(), "Вторая");
+        assert!(procedures[1].is_export());
+
+        assert_eq!(functions[0].name().as_str(), "Третья");
+        assert!(!functions[0].is_export());
+    }
+
+    #[test]
+    fn test_module_variables() {
+        let source = r#"
+Перем ПерваяПеременная;
+Перем ВтораяПеременная Экспорт;
+
+Процедура Тест()
+КонецПроцедуры
+        "#;
+
+        let (db, file_id) = create_db_with_file(source);
+        let sema = Semantics::new(&db);
+        let module = sema.module_from_file(file_id);
+
+        let variables = module.variables();
+        assert_eq!(variables.len(), 2);
+
+        assert_eq!(variables[0].name().as_str(), "ПерваяПеременная");
+        assert!(!variables[0].is_export());
+
+        assert_eq!(variables[1].name().as_str(), "ВтораяПеременная");
+        assert!(variables[1].is_export());
+    }
+
+    #[test]
+    fn test_empty_module() {
+        let source = "// Пустой модуль\n";
+
+        let (db, file_id) = create_db_with_file(source);
+        let sema = Semantics::new(&db);
+        let module = sema.module_from_file(file_id);
+
+        assert_eq!(module.procedures().len(), 0);
+        assert_eq!(module.functions().len(), 0);
+        assert_eq!(module.variables().len(), 0);
+    }
+
+    #[test]
+    fn reference_scope_distinguishes_export_methods() {
+        let source = r#"
+Процедура НеЭкспорт()
+КонецПроцедуры
+
+Процедура Экспортная() Экспорт
+КонецПроцедуры
+        "#;
+
+        let (db, file_id) = create_db_with_file(source);
+        let sema = Semantics::new(&db);
+
+        let private = sema.find_method(file_id, "НеЭкспорт").unwrap();
+        let exported = sema.find_method(file_id, "Экспортная").unwrap();
+
+        assert_eq!(
+            Definition::Method(private.id()).reference_scope(&db),
+            ReferenceScope::FileLocal,
+            "non-export procedure must stay file-local"
+        );
+        assert_eq!(
+            Definition::Method(exported.id()).reference_scope(&db),
+            ReferenceScope::ModuleSymbolWorkspace,
+            "Экспорт procedure must reach the whole source root"
+        );
+    }
+
+    #[test]
+    fn reference_scope_distinguishes_export_variables() {
+        let source = r#"
+Перем НеЭкспорт;
+Перем Экспортная Экспорт;
+        "#;
+
+        let (db, file_id) = create_db_with_file(source);
+        let sema = Semantics::new(&db);
+        let module = sema.module_from_file(file_id);
+        let variables = module.variables();
+
+        let private = variables.iter().find(|v| v.name().as_str() == "НеЭкспорт").unwrap();
+        let exported = variables.iter().find(|v| v.name().as_str() == "Экспортная").unwrap();
+
+        assert_eq!(
+            Definition::Variable(private.id()).reference_scope(&db),
+            ReferenceScope::FileLocal,
+        );
+        assert_eq!(
+            Definition::Variable(exported.id()).reference_scope(&db),
+            ReferenceScope::ModuleSymbolWorkspace,
+        );
+    }
+
+    #[test]
+    fn reference_scope_keeps_parameters_and_locals_file_local() {
+        let source = r#"
+Процедура Контейнер()
+КонецПроцедуры
+        "#;
+        let (db, file_id) = create_db_with_file(source);
+        let sema = Semantics::new(&db);
+        let method = sema.find_method(file_id, "Контейнер").unwrap();
+
+        let parameter = Definition::Parameter {
+            method_id: method.id(),
+            param_name: Name::new("Параметр"),
+            param_index: 0,
+        };
+        let local =
+            Definition::Local { method_id: method.id(), var_name: Name::new("Локальная") };
+
+        assert_eq!(parameter.reference_scope(&db), ReferenceScope::FileLocal);
+        assert_eq!(local.reference_scope(&db), ReferenceScope::FileLocal);
+    }
+
+    #[test]
+    fn reference_scope_returns_unknown_for_non_source_definitions() {
+        let (db, _file_id) = create_db_with_file("");
+
+        let builtin = Definition::BuiltinFunction(Name::new("Сообщить"));
+        let mdo = Definition::MdoCollectionType(bsl_metadata::MdoType::Catalog);
+        let virt = Definition::VirtualTableField {
+            table_name: Name::new("Документ"),
+            field_name: Name::new("Поле"),
+        };
+
+        assert_eq!(builtin.reference_scope(&db), ReferenceScope::Unknown);
+        assert_eq!(mdo.reference_scope(&db), ReferenceScope::Unknown);
+        assert_eq!(virt.reference_scope(&db), ReferenceScope::Unknown);
+        assert_eq!(Definition::Unresolved.reference_scope(&db), ReferenceScope::Unknown);
+    }
+
+    #[test]
+    fn name_usage_index_aggregates_files_and_normalizes_case() {
+        use crate::DefDatabase;
+        use base_db::SourceRootId;
+
+        let mut db = RootDatabaseImpl::default();
+        let file_a = FileId(0);
+        let file_b = FileId(1);
+        let file_c = FileId(2);
+
+        let mut file_set = vfs::file_set::FileSet::new();
+        file_set.insert(file_a, vfs::VfsPath::new("/a.bsl"));
+        file_set.insert(file_b, vfs::VfsPath::new("/b.bsl"));
+        file_set.insert(file_c, vfs::VfsPath::new("/c.bsl"));
+        let source_root = base_db::SourceRoot::new_local(file_set);
+        db.set_source_root(SourceRootId(0), source_root);
+        db.set_file_source_root(file_a, SourceRootId(0));
+        db.set_file_source_root(file_b, SourceRootId(0));
+        db.set_file_source_root(file_c, SourceRootId(0));
+        db.set_file_text(
+            file_a,
+            "Процедура ОбщийМетод() Экспорт\n    ОбщийМетод();\nКонецПроцедуры\n",
+        );
+        db.set_file_text(file_b, "Процедура B_метод()\n    общийметод();\nКонецПроцедуры\n");
+        db.set_file_text(file_c, "Процедура C_метод()\nКонецПроцедуры\n");
+
+        let aggregator = db.name_usage_index(SourceRootId(0));
+        let lookup = normalize_usage_name(&Name::new("ОбщийМетод"));
+
+        let mut files = aggregator.files_with(&lookup).to_vec();
+        files.sort_unstable();
+        assert_eq!(files, vec![file_a, file_b], "file C must be excluded from the bucket");
+
+        assert!(aggregator
+            .files_with(&normalize_usage_name(&Name::new("НеУпоминается")))
+            .is_empty());
+    }
+}

@@ -1,0 +1,490 @@
+use crate::error::Result;
+use crate::metadata_object::{AttributeType, MdoType, PlatformValueType};
+
+static REF_TYPE_MAP: &[(&str, MdoType)] = &[
+    ("cfg:CatalogRef", MdoType::Catalog),
+    ("cfg:CatalogObject", MdoType::Catalog),
+    ("cfg:DocumentRef", MdoType::Document),
+    ("cfg:DocumentObject", MdoType::Document),
+    ("cfg:InformationRegisterRef", MdoType::InformationRegister),
+    ("cfg:AccumulationRegisterRef", MdoType::AccumulationRegister),
+    ("cfg:AccountingRegisterRef", MdoType::AccountingRegister),
+    ("cfg:CalculationRegisterRef", MdoType::CalculationRegister),
+    ("cfg:EnumRef", MdoType::Enum),
+    ("cfg:TaskRef", MdoType::Task),
+    ("cfg:TaskObject", MdoType::Task),
+    ("cfg:ExchangePlanRef", MdoType::ExchangePlan),
+    ("cfg:ExchangePlanObject", MdoType::ExchangePlan),
+    ("cfg:BusinessProcessRef", MdoType::BusinessProcess),
+    ("cfg:BusinessProcessObject", MdoType::BusinessProcess),
+    ("cfg:BusinessProcessRoutePointRef", MdoType::BusinessProcess),
+    ("cfg:ChartOfCharacteristicTypesRef", MdoType::ChartOfCharacteristicTypes),
+    ("cfg:ChartOfCharacteristicTypesObject", MdoType::ChartOfCharacteristicTypes),
+    ("cfg:ChartOfAccountsRef", MdoType::ChartOfAccounts),
+    ("cfg:ChartOfAccountsObject", MdoType::ChartOfAccounts),
+    ("cfg:ChartOfCalculationTypesRef", MdoType::ChartOfCalculationTypes),
+    ("cfg:ChartOfCalculationTypesObject", MdoType::ChartOfCalculationTypes),
+    ("cfg:DataProcessorObject", MdoType::DataProcessor),
+    ("cfg:ReportObject", MdoType::Report),
+    ("cfg:ConstantValueManager", MdoType::Constant),
+    ("cfg:InformationRegisterRecordSet", MdoType::InformationRegister),
+    ("cfg:AccumulationRegisterRecordSet", MdoType::AccumulationRegister),
+    ("cfg:AccountingRegisterRecordSet", MdoType::AccountingRegister),
+    ("cfg:CalculationRegisterRecordSet", MdoType::CalculationRegister),
+];
+
+static TYPE_SET_MAP: &[(&str, MdoType)] = &[
+    ("cfg:CatalogRef", MdoType::Catalog),
+    ("cfg:DocumentRef", MdoType::Document),
+    ("cfg:BusinessProcessRef", MdoType::BusinessProcess),
+    ("cfg:TaskRef", MdoType::Task),
+    ("cfg:EnumRef", MdoType::Enum),
+    ("cfg:InformationRegisterRef", MdoType::InformationRegister),
+    ("cfg:AccumulationRegisterRef", MdoType::AccumulationRegister),
+    ("cfg:AccountingRegisterRef", MdoType::AccountingRegister),
+    ("cfg:CalculationRegisterRef", MdoType::CalculationRegister),
+    ("cfg:ChartOfCharacteristicTypesRef", MdoType::ChartOfCharacteristicTypes),
+    ("cfg:ChartOfAccountsRef", MdoType::ChartOfAccounts),
+    ("cfg:ChartOfCalculationTypesRef", MdoType::ChartOfCalculationTypes),
+    ("cfg:ExchangePlanRef", MdoType::ExchangePlan),
+];
+
+static OBJECT_TYPE_MAP: &[(&str, MdoType)] = &[
+    ("cfg:CatalogObject", MdoType::Catalog),
+    ("cfg:DocumentObject", MdoType::Document),
+    ("cfg:BusinessProcessObject", MdoType::BusinessProcess),
+    ("cfg:TaskObject", MdoType::Task),
+    ("cfg:DataProcessorObject", MdoType::DataProcessor),
+    ("cfg:ReportObject", MdoType::Report),
+    ("cfg:ChartOfCharacteristicTypesObject", MdoType::ChartOfCharacteristicTypes),
+    ("cfg:ChartOfCalculationTypesObject", MdoType::ChartOfCalculationTypes),
+    ("cfg:BusinessProcessRoutePointRef", MdoType::BusinessProcess),
+];
+
+struct TypeQualifiers {
+    string_length: Option<u32>,
+    number_digits: Option<u8>,
+    number_fraction_digits: Option<u8>,
+    date_fractions: Option<String>,
+}
+
+impl TypeQualifiers {
+    fn from_node(type_node: roxmltree::Node<'_, '_>) -> Self {
+        let string_length = type_node
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "StringQualifiers")
+            .and_then(|sq| {
+                sq.children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "Length")
+                    .and_then(|n| n.text())
+                    .and_then(|s| s.parse().ok())
+            });
+
+        let (number_digits, number_fraction_digits) = type_node
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "NumberQualifiers")
+            .map(|nq| {
+                let digits = nq
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "Digits")
+                    .and_then(|n| n.text())
+                    .and_then(|s| s.parse().ok());
+                let frac = nq
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "FractionDigits")
+                    .and_then(|n| n.text())
+                    .and_then(|s| s.parse().ok());
+                (digits, frac)
+            })
+            .unwrap_or((None, None));
+
+        let date_fractions = type_node
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "DateQualifiers")
+            .and_then(|dq| {
+                dq.children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "DateFractions")
+                    .and_then(|n| n.text())
+                    .map(|s| s.to_string())
+            });
+
+        TypeQualifiers { string_length, number_digits, number_fraction_digits, date_fractions }
+    }
+}
+
+pub(crate) fn parse_type_xml(type_node: roxmltree::Node<'_, '_>) -> Result<AttributeType> {
+    let qualifiers = TypeQualifiers::from_node(type_node);
+
+    let type_strs: Vec<&str> = type_node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Type")
+        .filter_map(|n| n.text())
+        .collect();
+
+    let type_set_strs: Vec<&str> = type_node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "TypeSet")
+        .filter_map(|n| n.text())
+        .collect();
+
+    let mut all_types = Vec::new();
+
+    for type_str in &type_strs {
+        let parsed_type = parse_single_type(type_str, &qualifiers)?;
+        all_types.push(parsed_type);
+    }
+
+    if let Some(type_set) = type_set_strs.first() {
+        tracing::debug!(
+            type_set = %type_set,
+            concrete_types_count = type_strs.len(),
+            "parse_type_xml: found TypeSet"
+        );
+
+        if let Some(parsed) = parse_type_set(type_set) {
+            tracing::debug!(type_set = %type_set, "adding TypeSet to types list");
+            all_types.push(parsed);
+        }
+    }
+
+    match all_types.len() {
+        0 => {
+            // A `<Type/>` with no resolvable entries is an ordinary, frequent shape in
+            // metadata XML (e.g. an attribute typed only by a type set we don't model),
+            // not an error — log at debug so it does not flood a whole-config scan.
+            tracing::debug!(
+                types = ?type_strs,
+                type_sets = ?type_set_strs,
+                "parse_type_xml: no types collected, returning Unknown"
+            );
+            Ok(AttributeType::Unknown)
+        }
+        1 => {
+            tracing::debug!("parse_type_xml: single type");
+            Ok(all_types.into_iter().next().unwrap())
+        }
+        _ => {
+            tracing::debug!(types_count = all_types.len(), "parse_type_xml: composite type");
+            Ok(AttributeType::Composite { types: all_types })
+        }
+    }
+}
+
+fn parse_type_set(type_set: &str) -> Option<AttributeType> {
+    if type_set == "cfg:AnyIBRef" {
+        return Some(AttributeType::AnyRef);
+    }
+
+    if type_set == "cfg:BusinessProcessRoutePointRef" {
+        return Some(AttributeType::AnyObjectRef { mdo_type: MdoType::BusinessProcess });
+    }
+
+    if let Some(name) = type_set.strip_prefix("cfg:DefinedType.") {
+        return Some(AttributeType::DefinedType { name: name.to_string() });
+    }
+
+    if let Some(name) = type_set.strip_prefix("cfg:Characteristic.") {
+        return Some(AttributeType::Ref {
+            mdo_type: MdoType::ChartOfCharacteristicTypes,
+            name: name.to_string(),
+        });
+    }
+
+    if let Some((_, mdo_type)) = TYPE_SET_MAP.iter().find(|(k, _)| *k == type_set) {
+        return Some(AttributeType::AnyObjectRef { mdo_type: *mdo_type });
+    }
+
+    tracing::debug!(type_set = %type_set, "ignoring unrecognized TypeSet");
+    None
+}
+
+fn parse_single_type(type_str: &str, qualifiers: &TypeQualifiers) -> Result<AttributeType> {
+    tracing::debug!(type_str = %type_str, "parse_single_type");
+
+    match type_str {
+        "xs:boolean" => Ok(AttributeType::Boolean),
+
+        "xs:string" => Ok(AttributeType::String { length: qualifiers.string_length }),
+
+        "xs:decimal" => {
+            let precision = qualifiers.number_digits.unwrap_or(10);
+            let scale = qualifiers.number_fraction_digits.unwrap_or(0);
+            Ok(AttributeType::Number { precision, scale })
+        }
+
+        "xs:dateTime" => {
+            let is_datetime = qualifiers
+                .date_fractions
+                .as_deref()
+                .is_some_and(|df| df.eq_ignore_ascii_case("DateTime"));
+
+            if is_datetime {
+                Ok(AttributeType::DateTime)
+            } else {
+                Ok(AttributeType::Date)
+            }
+        }
+
+        s if s.starts_with("cfg:") => parse_reference_type(s),
+
+        "v8:UUID" => Ok(AttributeType::Uuid),
+        "v8:ValueStorage" => Ok(AttributeType::ValueStorage),
+
+        _ => match parse_platform_value_type(type_str) {
+            Some(pvt) => Ok(AttributeType::Platform(pvt)),
+            None => match resolve_platform_named(type_str) {
+                Some(resolved) => Ok(resolved),
+                None => {
+                    tracing::warn!(type_str = %type_str, "unknown type");
+                    Ok(AttributeType::Unknown)
+                }
+            },
+        },
+    }
+}
+
+/// Resolve a namespaced platform token (`<prefix>:<LocalName>`) against the
+/// platform catalogue by its local name. 1C emits the same logical type under
+/// version-namespaced prefixes (`d5p1:`/`d7p1:`/…), so matching whole tokens is
+/// fragile; the local name after the last `:` is the stable key, and the
+/// catalogue is indexed bilingually, so the English local name resolves to the
+/// canonical Russian name.
+fn resolve_platform_named(type_str: &str) -> Option<AttributeType> {
+    let (_prefix, local) = type_str.rsplit_once(':')?;
+    let ty = bsl_platform::PlatformDataInner::instance().get_type(local)?;
+    Some(AttributeType::PlatformNamed(ty.name.to_string()))
+}
+
+fn parse_platform_value_type(type_str: &str) -> Option<PlatformValueType> {
+    let pvt = match type_str {
+        "v8:ValueListType" => PlatformValueType::ValueList,
+        "v8:ValueTable" => PlatformValueType::ValueTable,
+        "v8:ValueTree" => PlatformValueType::ValueTree,
+        "v8:StandardPeriod" => PlatformValueType::StandardPeriod,
+        "v8:StandardBeginningDate" => PlatformValueType::StandardBeginningDate,
+        "v8:TypeDescription" => PlatformValueType::TypeDescription,
+        "v8:FixedStructure" => PlatformValueType::FixedStructure,
+        "v8:FixedArray" => PlatformValueType::FixedArray,
+        "v8:FixedMap" => PlatformValueType::FixedMap,
+        "v8:Type" => PlatformValueType::Type,
+        "v8:Null" => PlatformValueType::Null,
+        "v8ui:FormattedString" => PlatformValueType::FormattedString,
+        "v8ui:Picture" => PlatformValueType::Picture,
+        "v8ui:Color" => PlatformValueType::Color,
+        "v8ui:Font" => PlatformValueType::Font,
+        "mxl:SpreadsheetDocument" => PlatformValueType::SpreadsheetDocument,
+        "fd:FormattedDocument" => PlatformValueType::FormattedDocument,
+        "d7p1:Chart" => PlatformValueType::Chart,
+        "d5p1:GanttChart" => PlatformValueType::GanttChart,
+        "dcsset:SettingsComposer" => PlatformValueType::SettingsComposer,
+        "dcsset:Filter" => PlatformValueType::DataCompositionFilter,
+        _ => return None,
+    };
+    Some(pvt)
+}
+
+fn parse_cfg_platform_type(type_str: &str) -> Option<PlatformValueType> {
+    let pvt = match type_str {
+        "cfg:DynamicList" => PlatformValueType::DynamicList,
+        "cfg:ConstantsSet" => PlatformValueType::ConstantsSet,
+        "cfg:ReportBuilder" => PlatformValueType::ReportBuilder,
+        _ => return None,
+    };
+    Some(pvt)
+}
+
+fn parse_reference_type(type_str: &str) -> Result<AttributeType> {
+    if let Some(pvt) = parse_cfg_platform_type(type_str) {
+        return Ok(AttributeType::Platform(pvt));
+    }
+
+    if let Some((_, mdo_type)) = OBJECT_TYPE_MAP.iter().find(|(k, _)| *k == type_str) {
+        tracing::info!(type_str = %type_str, "Matched object type special case");
+        return Ok(AttributeType::AnyObjectRef { mdo_type: *mdo_type });
+    }
+
+    let parts: Vec<&str> = type_str.split('.').collect();
+    if parts.len() != 2 {
+        tracing::warn!(type_str = %type_str, "invalid reference type format");
+        return Ok(AttributeType::Unknown);
+    }
+
+    let ref_type = parts[0];
+    let name = parts[1].to_string();
+
+    if let Some((_, mdo_type)) = REF_TYPE_MAP.iter().find(|(k, _)| *k == ref_type) {
+        return Ok(AttributeType::Ref { mdo_type: *mdo_type, name });
+    }
+
+    if ref_type.ends_with("RecordManager") {
+        tracing::debug!(type_str = %type_str, "record-manager type not modelled yet; treated as Unknown");
+        return Ok(AttributeType::Unknown);
+    }
+
+    tracing::warn!(
+        ref_type = %ref_type,
+        full_type_str = %type_str,
+        "unsupported reference type"
+    );
+    Ok(AttributeType::Unknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qualifiers() -> TypeQualifiers {
+        TypeQualifiers {
+            string_length: None,
+            number_digits: None,
+            number_fraction_digits: None,
+            date_fractions: None,
+        }
+    }
+
+    #[test]
+    fn classifies_every_platform_value_token() {
+        for (token, expected) in [
+            ("v8:ValueListType", PlatformValueType::ValueList),
+            ("v8:ValueTable", PlatformValueType::ValueTable),
+            ("v8:ValueTree", PlatformValueType::ValueTree),
+            ("v8:StandardPeriod", PlatformValueType::StandardPeriod),
+            ("v8:StandardBeginningDate", PlatformValueType::StandardBeginningDate),
+            ("v8:TypeDescription", PlatformValueType::TypeDescription),
+            ("v8:FixedStructure", PlatformValueType::FixedStructure),
+            ("v8:FixedArray", PlatformValueType::FixedArray),
+            ("v8:FixedMap", PlatformValueType::FixedMap),
+            ("v8:Type", PlatformValueType::Type),
+            ("v8:Null", PlatformValueType::Null),
+            ("v8ui:FormattedString", PlatformValueType::FormattedString),
+            ("v8ui:Picture", PlatformValueType::Picture),
+            ("v8ui:Color", PlatformValueType::Color),
+            ("v8ui:Font", PlatformValueType::Font),
+            ("mxl:SpreadsheetDocument", PlatformValueType::SpreadsheetDocument),
+            ("fd:FormattedDocument", PlatformValueType::FormattedDocument),
+            ("d7p1:Chart", PlatformValueType::Chart),
+            ("d5p1:GanttChart", PlatformValueType::GanttChart),
+            ("dcsset:SettingsComposer", PlatformValueType::SettingsComposer),
+            ("dcsset:Filter", PlatformValueType::DataCompositionFilter),
+        ] {
+            assert_eq!(parse_platform_value_type(token), Some(expected), "token {token}");
+            assert_eq!(
+                parse_single_type(token, &qualifiers()).unwrap(),
+                AttributeType::Platform(expected),
+                "single-type {token}",
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_whole_token_platform_types_resolve() {
+        for (token, expected) in [
+            ("cfg:DynamicList", PlatformValueType::DynamicList),
+            ("cfg:ConstantsSet", PlatformValueType::ConstantsSet),
+            ("cfg:ReportBuilder", PlatformValueType::ReportBuilder),
+        ] {
+            assert_eq!(
+                parse_single_type(token, &qualifiers()).unwrap(),
+                AttributeType::Platform(expected),
+                "cfg platform token {token}",
+            );
+        }
+    }
+
+    #[test]
+    fn namespaced_platform_tokens_resolve_via_catalogue() {
+        for (token, expected_ru) in [
+            ("d5p1:TextDocument", "ТекстовыйДокумент"),
+            ("pdfdoc:PDFDocument", "ДокументPDF"),
+            ("ent:AccountingRecordType", "ВидДвиженияБухгалтерии"),
+            ("d5p1:GeographicalSchema", "ГеографическаяСхема"),
+        ] {
+            assert_eq!(
+                parse_single_type(token, &qualifiers()).unwrap(),
+                AttributeType::PlatformNamed(expected_ru.to_string()),
+                "token {token}",
+            );
+        }
+    }
+
+    #[test]
+    fn xdto_named_token_resolves_to_class_type() {
+        // `FlowchartContextType` is the XDTO type name of `ГрафическаяСхема`;
+        // the token must resolve to the class type via the catalogue's XDTO alias.
+        assert_eq!(
+            parse_single_type("d5p1:FlowchartContextType", &qualifiers()).unwrap(),
+            AttributeType::PlatformNamed("ГрафическаяСхема".to_string()),
+        );
+    }
+
+    #[test]
+    fn platform_token_resolution_is_namespace_prefix_agnostic() {
+        // 1C emits the same logical type under version-namespaced prefixes;
+        // both must resolve to the same Russian type name.
+        let d5 = parse_single_type("d5p1:Chart", &qualifiers()).unwrap();
+        assert_eq!(d5, AttributeType::PlatformNamed("Диаграмма".to_string()));
+    }
+
+    #[test]
+    fn unknown_namespaced_token_stays_unknown() {
+        assert_eq!(
+            parse_single_type("zzz:DefinitelyNotAType", &qualifiers()).unwrap(),
+            AttributeType::Unknown,
+        );
+    }
+
+    #[test]
+    fn undotted_chart_of_characteristic_types_object_token_is_any_object_ref() {
+        assert_eq!(
+            parse_single_type("cfg:ChartOfCharacteristicTypesObject", &qualifiers()).unwrap(),
+            AttributeType::AnyObjectRef { mdo_type: MdoType::ChartOfCharacteristicTypes },
+        );
+    }
+
+    #[test]
+    fn undotted_chart_of_calculation_types_object_token_is_any_object_ref() {
+        assert_eq!(
+            parse_single_type("cfg:ChartOfCalculationTypesObject", &qualifiers()).unwrap(),
+            AttributeType::AnyObjectRef { mdo_type: MdoType::ChartOfCalculationTypes },
+        );
+    }
+
+    #[test]
+    fn record_manager_token_is_silently_unknown() {
+        assert_eq!(
+            parse_single_type("cfg:InformationRegisterRecordManager.Курсы", &qualifiers()).unwrap(),
+            AttributeType::Unknown,
+        );
+    }
+
+    #[test]
+    fn uuid_and_value_storage_keep_dedicated_variants() {
+        assert_eq!(parse_platform_value_type("v8:UUID"), None);
+        assert_eq!(parse_platform_value_type("v8:ValueStorage"), None);
+        assert_eq!(parse_single_type("v8:UUID", &qualifiers()).unwrap(), AttributeType::Uuid);
+        assert_eq!(
+            parse_single_type("v8:ValueStorage", &qualifiers()).unwrap(),
+            AttributeType::ValueStorage
+        );
+    }
+
+    #[test]
+    fn fill_checking_is_not_a_value_type_but_resolves_via_catalogue() {
+        // Not one of the hand-modelled kernel value types...
+        assert_eq!(parse_platform_value_type("v8:FillChecking"), None);
+        // ...but it is a real platform type, so the catalogue fallback resolves it.
+        assert_eq!(
+            parse_single_type("v8:FillChecking", &qualifiers()).unwrap(),
+            AttributeType::PlatformNamed("ПроверкаЗаполнения".to_string())
+        );
+    }
+
+    #[test]
+    fn truly_unknown_token_stays_unknown() {
+        assert_eq!(parse_platform_value_type("v8:Nonsense"), None);
+        assert_eq!(
+            parse_single_type("v8:Nonsense", &qualifiers()).unwrap(),
+            AttributeType::Unknown
+        );
+    }
+}

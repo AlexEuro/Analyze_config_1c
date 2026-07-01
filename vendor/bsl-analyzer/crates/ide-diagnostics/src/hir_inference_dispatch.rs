@@ -1,0 +1,148 @@
+use crate::{handlers, Diagnostic, DiagnosticCode, DiagnosticsContext};
+use hir::{BodySourceMap, DefWithBodyId, ExprId, InferenceDiagnostic, RedundantAccessKind};
+use ide_db::TextRange;
+
+pub(crate) const INFERENCE_DIAGNOSTICS: &[DiagnosticCode] = &[
+    DiagnosticCode::UnresolvedMethodCall,
+    DiagnosticCode::MismatchedArgCount,
+    DiagnosticCode::TypeMismatch,
+    DiagnosticCode::TypeMismatchByDocComment,
+    DiagnosticCode::UnresolvedField,
+    DiagnosticCode::ReadOnlyPropertyAssignment,
+    DiagnosticCode::RedundantAccessToObject,
+    DiagnosticCode::MissedRequiredParameter,
+];
+
+pub fn collect_inference_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+    if !ctx.config.any_enabled(INFERENCE_DIAGNOSTICS) {
+        return Vec::new();
+    }
+
+    let infer = ctx.infer();
+    if infer.diagnostics.is_empty() {
+        return Vec::new();
+    }
+
+    dispatch_pairs(ctx, &infer.diagnostics)
+}
+
+pub fn collect_arg_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+    if !ctx
+        .config
+        .any_enabled(&[DiagnosticCode::TypeMismatch, DiagnosticCode::TypeMismatchByDocComment])
+    {
+        return Vec::new();
+    }
+
+    let arg_diags = ctx.arg_diagnostics();
+    if arg_diags.is_empty() {
+        return Vec::new();
+    }
+
+    dispatch_pairs(ctx, &arg_diags)
+}
+
+fn dispatch_pairs(
+    ctx: &DiagnosticsContext,
+    pairs: &[(DefWithBodyId, InferenceDiagnostic)],
+) -> Vec<Diagnostic> {
+    let module_bodies = ctx.module_bodies();
+    let mut diagnostics = Vec::new();
+
+    for (owner, diag) in pairs {
+        let source_map = match owner {
+            DefWithBodyId::Method(local_id) => module_bodies.source_map(*local_id),
+            DefWithBodyId::ModuleCode => module_bodies.module_code_result().map(|r| &r.source_map),
+        };
+        let Some(source_map) = source_map else {
+            tracing::debug!(
+                ?owner,
+                ?diag,
+                "dropping inference diagnostic: owning body has no source map"
+            );
+            continue;
+        };
+
+        let Some(range) = diagnostic_range(source_map, diag) else {
+            tracing::debug!(?owner, ?diag, "dropping inference diagnostic: ExprId has no range");
+            continue;
+        };
+
+        if let Some(d) = dispatch_inference_diagnostic(diag, range, ctx) {
+            diagnostics.push(d);
+        }
+    }
+
+    diagnostics
+}
+
+fn diagnostic_expr(diag: &InferenceDiagnostic) -> ExprId {
+    match diag {
+        InferenceDiagnostic::UnresolvedMethodCall { expr, .. } => *expr,
+        InferenceDiagnostic::MismatchedArgCount { call_expr, .. } => *call_expr,
+        InferenceDiagnostic::TypeMismatch { expr, .. } => *expr,
+        InferenceDiagnostic::UnresolvedField { expr, .. } => *expr,
+        InferenceDiagnostic::ReadOnlyPropertyAssignment { lhs, .. } => *lhs,
+        InferenceDiagnostic::RedundantAccessToObjectTwoLevel { expr, .. } => *expr,
+        InferenceDiagnostic::MissedRequiredParameterCommonModule { expr, .. } => *expr,
+    }
+}
+
+fn diagnostic_range(source_map: &BodySourceMap, diag: &InferenceDiagnostic) -> Option<TextRange> {
+    source_map.expr_range(diagnostic_expr(diag))
+}
+
+fn dispatch_inference_diagnostic(
+    diag: &InferenceDiagnostic,
+    range: TextRange,
+    ctx: &DiagnosticsContext,
+) -> Option<Diagnostic> {
+    match diag {
+        InferenceDiagnostic::UnresolvedMethodCall { receiver_name, method_name, kind, .. } => {
+            handlers::unresolved_method_call::from_hir(
+                receiver_name,
+                method_name,
+                *kind,
+                range,
+                ctx,
+            )
+        }
+        InferenceDiagnostic::MismatchedArgCount { required_count, total_count, found, .. } => {
+            handlers::mismatched_arg_count::from_hir(
+                *required_count,
+                *total_count,
+                *found,
+                range,
+                ctx,
+            )
+        }
+        InferenceDiagnostic::TypeMismatch { expected, actual, from_doc_comment, .. } => {
+            if *from_doc_comment {
+                handlers::type_mismatch_by_doc_comment::from_hir(*expected, *actual, range, ctx)
+            } else {
+                handlers::type_mismatch::from_hir(*expected, *actual, range, ctx)
+            }
+        }
+        InferenceDiagnostic::UnresolvedField { receiver_ty, field_name, .. } => {
+            handlers::unresolved_field::from_hir(*receiver_ty, field_name, range, ctx)
+        }
+        InferenceDiagnostic::ReadOnlyPropertyAssignment { receiver_ty, field_name, .. } => {
+            handlers::read_only_property::from_hir(*receiver_ty, field_name, range, ctx)
+        }
+        InferenceDiagnostic::RedundantAccessToObjectTwoLevel { module, .. } => {
+            let kind = RedundantAccessKind::TwoLevel { module: module.as_str().to_string() };
+            handlers::redundant_access_to_object::from_hir(&kind, range, ctx)
+        }
+        InferenceDiagnostic::MissedRequiredParameterCommonModule {
+            callee, module, args, ..
+        } => handlers::missed_required_parameter::from_hir(
+            callee.as_str(),
+            Some(module.as_str()),
+            None,
+            None,
+            args,
+            range,
+            ctx,
+        ),
+    }
+}

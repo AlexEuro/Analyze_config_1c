@@ -1,0 +1,646 @@
+use bsl_metadata::MdoType;
+use rustc_hash::FxHashMap;
+use stdx::case::CaseExt;
+use vfs::FileId;
+
+use crate::body::{ExternalRef, ManagerType};
+use crate::Name;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModuleIndex {
+    common_modules: FxHashMap<String, FileId>,
+
+    common_modules_display: FxHashMap<String, String>,
+
+    managers: FxHashMap<(ManagerType, String), FileId>,
+
+    object_modules: FxHashMap<(MdoType, String), FileId>,
+
+    record_set_modules: FxHashMap<(MdoType, String), FileId>,
+}
+
+impl ModuleIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn build_from_paths<'a>(paths: impl Iterator<Item = (FileId, &'a str)>) -> Self {
+        let mut index = Self::new();
+
+        for (file_id, path) in paths {
+            let normalized = path.replace('\\', "/");
+
+            let Some((module_type, name, file_kind)) = parse_module_path(&normalized) else {
+                continue;
+            };
+            let lower = name.fold_lower();
+
+            match file_kind {
+                ModuleFileKind::Common => {
+                    index.common_modules_display.insert(lower.clone(), name.to_string());
+                    index.common_modules.insert(lower, file_id);
+                }
+                ModuleFileKind::Manager => {
+                    if let Some(manager_type) = module_type.to_manager_type() {
+                        index.managers.insert((manager_type, lower), file_id);
+                    }
+                }
+                ModuleFileKind::Object => {
+                    if let Some(mdo_type) = module_type.to_mdo_type() {
+                        index.object_modules.insert((mdo_type, lower), file_id);
+                    }
+                }
+                ModuleFileKind::RecordSet => {
+                    if let Some(mdo_type) = module_type.to_mdo_type() {
+                        index.record_set_modules.insert((mdo_type, lower), file_id);
+                    }
+                }
+            }
+        }
+
+        index
+    }
+
+    pub fn resolve(&self, external_ref: &ExternalRef) -> Option<FileId> {
+        match external_ref {
+            ExternalRef::QualifiedCall { receiver, .. } => self.resolve_common_module(receiver),
+            ExternalRef::ManagerAccess { manager_type, object_name, .. } => {
+                self.resolve_manager(*manager_type, object_name)
+            }
+        }
+    }
+
+    pub fn resolve_common_module(&self, name: &Name) -> Option<FileId> {
+        self.common_modules.get(&name.as_str().fold_lower()).copied()
+    }
+
+    /// Canonical (original-case) name of a common module, or `None` if no such module
+    /// is known. Used to give `ОбщийМодуль("имя")` a `TypeKind::CommonModule` whose name
+    /// is case-stable, so the same module never interns to two distinct types.
+    pub fn canonical_common_module_name(&self, name: &Name) -> Option<&str> {
+        self.common_modules_display.get(&name.as_str().fold_lower()).map(String::as_str)
+    }
+
+    pub fn resolve_manager(&self, manager_type: ManagerType, name: &Name) -> Option<FileId> {
+        self.managers.get(&(manager_type, name.as_str().fold_lower())).copied()
+    }
+
+    pub fn resolve_object_module(&self, mdo_type: MdoType, name: &Name) -> Option<FileId> {
+        self.object_modules.get(&(mdo_type, name.as_str().fold_lower())).copied()
+    }
+
+    pub fn resolve_record_set_module(&self, mdo_type: MdoType, name: &Name) -> Option<FileId> {
+        self.record_set_modules.get(&(mdo_type, name.as_str().fold_lower())).copied()
+    }
+
+    pub fn common_module_count(&self) -> usize {
+        self.common_modules.len()
+    }
+
+    pub fn manager_count(&self) -> usize {
+        self.managers.len()
+    }
+
+    pub fn object_module_count(&self) -> usize {
+        self.object_modules.len()
+    }
+
+    pub fn record_set_module_count(&self) -> usize {
+        self.record_set_modules.len()
+    }
+
+    pub fn common_module_display_names(&self) -> impl Iterator<Item = &str> {
+        self.common_modules.keys().map(|lower| {
+            self.common_modules_display.get(lower).map(|s| s.as_str()).unwrap_or(lower)
+        })
+    }
+
+    pub fn common_module_names(&self) -> impl Iterator<Item = &str> {
+        self.common_modules.keys().map(|s| s.as_str())
+    }
+
+    /// Resolve a path-derived [`ModuleKey`] back to its `FileId`, mirroring the
+    /// per-kind `resolve_*` routes used during dependency resolution.
+    pub fn resolve_module_key(&self, key: &ModuleKey) -> Option<FileId> {
+        let name = Name::new(key.name());
+        match key {
+            ModuleKey::Common { .. } => self.resolve_common_module(&name),
+            ModuleKey::Manager { mdo_type, .. } => {
+                self.resolve_manager(ManagerType::from_mdo_type(*mdo_type)?, &name)
+            }
+            ModuleKey::Object { mdo_type, .. } => self.resolve_object_module(*mdo_type, &name),
+            ModuleKey::RecordSet { mdo_type, .. } => {
+                self.resolve_record_set_module(*mdo_type, &name)
+            }
+        }
+    }
+}
+
+/// A durable, path-derived identity for an indexed BSL module. The role plus the
+/// metadata-object type and object name fully determine which module file the
+/// name belongs to, so it round-trips: [`module_key_for_path`] derives it from a
+/// path and [`ModuleIndex::resolve_module_key`] resolves it back to a `FileId`
+/// in the current revision. Common modules carry no metadata-object type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModuleKey {
+    Common { name: String },
+    Manager { mdo_type: MdoType, name: String },
+    Object { mdo_type: MdoType, name: String },
+    RecordSet { mdo_type: MdoType, name: String },
+}
+
+impl ModuleKey {
+    pub fn name(&self) -> &str {
+        match self {
+            ModuleKey::Common { name }
+            | ModuleKey::Manager { name, .. }
+            | ModuleKey::Object { name, .. }
+            | ModuleKey::RecordSet { name, .. } => name,
+        }
+    }
+
+    /// The metadata-object type, or `None` for common modules.
+    pub fn mdo_type(&self) -> Option<MdoType> {
+        match self {
+            ModuleKey::Common { .. } => None,
+            ModuleKey::Manager { mdo_type, .. }
+            | ModuleKey::Object { mdo_type, .. }
+            | ModuleKey::RecordSet { mdo_type, .. } => Some(*mdo_type),
+        }
+    }
+}
+
+/// Derive a [`ModuleKey`] from a module file path. Returns `None` for files that
+/// are not indexable user modules (forms, commands, non-module files).
+pub fn module_key_for_path(path: &str) -> Option<ModuleKey> {
+    let normalized = path.replace('\\', "/");
+    let (module_type, name, file_kind) = parse_module_path(&normalized)?;
+    Some(match file_kind {
+        ModuleFileKind::Common => ModuleKey::Common { name },
+        ModuleFileKind::Manager => {
+            ModuleKey::Manager { mdo_type: module_type.to_mdo_type()?, name }
+        }
+        ModuleFileKind::Object => ModuleKey::Object { mdo_type: module_type.to_mdo_type()?, name },
+        ModuleFileKind::RecordSet => {
+            ModuleKey::RecordSet { mdo_type: module_type.to_mdo_type()?, name }
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModulePathType {
+    CommonModule,
+    Document,
+    Catalog,
+    DataProcessor,
+    Report,
+    InformationRegister,
+    AccumulationRegister,
+    AccountingRegister,
+    CalculationRegister,
+    ChartOfCharacteristicTypes,
+    ChartOfAccounts,
+    ChartOfCalculationTypes,
+    BusinessProcess,
+    Task,
+    Enum,
+    ExchangePlan,
+    ExternalDataSource,
+    Constant,
+}
+
+impl ModulePathType {
+    fn to_manager_type(self) -> Option<ManagerType> {
+        Some(match self {
+            ModulePathType::CommonModule => return None,
+            ModulePathType::Document => ManagerType::Documents,
+            ModulePathType::Catalog => ManagerType::Catalogs,
+            ModulePathType::DataProcessor => ManagerType::DataProcessors,
+            ModulePathType::Report => ManagerType::Reports,
+            ModulePathType::InformationRegister => ManagerType::InformationRegisters,
+            ModulePathType::AccumulationRegister => ManagerType::AccumulationRegisters,
+            ModulePathType::AccountingRegister => ManagerType::AccountingRegisters,
+            ModulePathType::CalculationRegister => ManagerType::CalculationRegisters,
+            ModulePathType::ChartOfCharacteristicTypes => ManagerType::ChartsOfCharacteristicTypes,
+            ModulePathType::ChartOfAccounts => ManagerType::ChartsOfAccounts,
+            ModulePathType::ChartOfCalculationTypes => ManagerType::ChartsOfCalculationTypes,
+            ModulePathType::BusinessProcess => ManagerType::BusinessProcesses,
+            ModulePathType::Task => ManagerType::Tasks,
+            ModulePathType::Enum => ManagerType::Enums,
+            ModulePathType::ExchangePlan => ManagerType::ExchangePlans,
+            ModulePathType::ExternalDataSource => ManagerType::ExternalDataSources,
+            ModulePathType::Constant => ManagerType::Constants,
+        })
+    }
+
+    fn to_mdo_type(self) -> Option<MdoType> {
+        Some(match self {
+            ModulePathType::CommonModule => return None,
+            ModulePathType::Document => MdoType::Document,
+            ModulePathType::Catalog => MdoType::Catalog,
+            ModulePathType::DataProcessor => MdoType::DataProcessor,
+            ModulePathType::Report => MdoType::Report,
+            ModulePathType::InformationRegister => MdoType::InformationRegister,
+            ModulePathType::AccumulationRegister => MdoType::AccumulationRegister,
+            ModulePathType::AccountingRegister => MdoType::AccountingRegister,
+            ModulePathType::CalculationRegister => MdoType::CalculationRegister,
+            ModulePathType::ChartOfCharacteristicTypes => MdoType::ChartOfCharacteristicTypes,
+            ModulePathType::ChartOfAccounts => MdoType::ChartOfAccounts,
+            ModulePathType::ChartOfCalculationTypes => MdoType::ChartOfCalculationTypes,
+            ModulePathType::BusinessProcess => MdoType::BusinessProcess,
+            ModulePathType::Task => MdoType::Task,
+            ModulePathType::Enum => MdoType::Enum,
+            ModulePathType::ExchangePlan => MdoType::ExchangePlan,
+            ModulePathType::ExternalDataSource => MdoType::ExternalDataSource,
+            ModulePathType::Constant => MdoType::Constant,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModuleFileKind {
+    Common,
+    Manager,
+    Object,
+    RecordSet,
+}
+
+fn module_path_type_from_segment(segment: &str) -> Option<ModulePathType> {
+    match segment.fold_lower().as_str() {
+        "commonmodules" | "общиемодули" => Some(ModulePathType::CommonModule),
+        "documents" | "документы" => Some(ModulePathType::Document),
+        "catalogs" | "справочники" => Some(ModulePathType::Catalog),
+        "dataprocessors" | "обработки" => Some(ModulePathType::DataProcessor),
+        "reports" | "отчёты" | "отчеты" => Some(ModulePathType::Report),
+        "informationregisters" | "регистрысведений" => {
+            Some(ModulePathType::InformationRegister)
+        }
+        "accumulationregisters" | "регистрынакопления" => {
+            Some(ModulePathType::AccumulationRegister)
+        }
+        "accountingregisters" | "регистрыбухгалтерии" => {
+            Some(ModulePathType::AccountingRegister)
+        }
+        "calculationregisters" | "регистрырасчёта" | "регистрырасчета" => {
+            Some(ModulePathType::CalculationRegister)
+        }
+        "chartsofcharacteristictypes" | "планывидовхарактеристик" => {
+            Some(ModulePathType::ChartOfCharacteristicTypes)
+        }
+        "chartsofaccounts" | "планысчетов" => Some(ModulePathType::ChartOfAccounts),
+        "chartsofcalculationtypes" | "планывидоврасчёта" | "планывидоврасчета" => {
+            Some(ModulePathType::ChartOfCalculationTypes)
+        }
+        "businessprocesses" | "бизнеспроцессы" => {
+            Some(ModulePathType::BusinessProcess)
+        }
+        "tasks" | "задачи" => Some(ModulePathType::Task),
+        "enums" | "перечисления" => Some(ModulePathType::Enum),
+        "exchangeplans" | "планыобмена" => Some(ModulePathType::ExchangePlan),
+        "externaldatasources" | "внешниеисточникиданных" => {
+            Some(ModulePathType::ExternalDataSource)
+        }
+        "constants" | "константы" => Some(ModulePathType::Constant),
+        _ => None,
+    }
+}
+
+/// A durable, path-derived identity for a form module. A managed form module lives
+/// at `…/Ext/Form/Module.bsl`; the owner is the metadata object whose `Forms/`
+/// directory contains it, or `None` for a common form (`CommonForms/…`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormKey {
+    pub owner: Option<(MdoType, String)>,
+    pub form_name: String,
+}
+
+/// Parse a form module path into its owner + form name, or `None` if the path is
+/// not a managed form module. Mirrors the authoritative detection in
+/// `ide-db/src/metadata.rs` (managed-form suffix `…/Ext/Form/Module.bsl`),
+/// including its exact-case service-folder matching: a path this parser accepts but
+/// `metadata.rs` would not loads no `module_metadata.form`, so matching its casing
+/// keeps the form pass from claiming a form whose metadata never loads.
+pub fn parse_form_module_path(path: &str) -> Option<FormKey> {
+    let normalized = path.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    let n = parts.len();
+    if n < 5 || parts[n - 1] != "Module.bsl" || parts[n - 2] != "Form" || parts[n - 3] != "Ext" {
+        return None;
+    }
+    let form_name = parts[n - 4].to_string();
+    let container = parts[n - 5];
+    if container == "CommonForms" || container == "ОбщиеФормы" {
+        return Some(FormKey { owner: None, form_name });
+    }
+    if container == "Forms" && n >= 7 {
+        let object = parts[n - 6].to_string();
+        let mdo_type = module_path_type_from_segment(parts[n - 7])?.to_mdo_type()?;
+        return Some(FormKey { owner: Some((mdo_type, object)), form_name });
+    }
+    None
+}
+
+fn parse_module_path(path: &str) -> Option<(ModulePathType, String, ModuleFileKind)> {
+    let parts: Vec<&str> = path.split('/').collect();
+
+    if parts.len() < 4 {
+        return None;
+    }
+
+    let path_lower = path.fold_lower();
+
+    for (i, part) in parts.iter().enumerate().rev() {
+        let module_type = module_path_type_from_segment(part);
+
+        if let Some(mod_type) = module_type {
+            if i + 1 < parts.len() {
+                let name = parts[i + 1].to_string();
+
+                if mod_type == ModulePathType::CommonModule {
+                    if path_lower.ends_with("module.bsl")
+                        && !path_lower.ends_with("managermodule.bsl")
+                        && !path_lower.ends_with("objectmodule.bsl")
+                        && !path_lower.ends_with("recordsetmodule.bsl")
+                    {
+                        return Some((mod_type, name, ModuleFileKind::Common));
+                    }
+                } else if path_lower.ends_with("managermodule.bsl") {
+                    return Some((mod_type, name, ModuleFileKind::Manager));
+                } else if path_lower.ends_with("objectmodule.bsl") {
+                    return Some((mod_type, name, ModuleFileKind::Object));
+                } else if path_lower.ends_with("recordsetmodule.bsl") {
+                    return Some((mod_type, name, ModuleFileKind::RecordSet));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_common_module_path() {
+        let path = "src/CommonModules/ОбщегоНазначения/Ext/Module.bsl";
+        let result = parse_module_path(path);
+        assert_eq!(
+            result,
+            Some((
+                ModulePathType::CommonModule,
+                "ОбщегоНазначения".to_string(),
+                ModuleFileKind::Common,
+            )),
+        );
+    }
+
+    #[test]
+    fn test_parse_document_path() {
+        let path = "Documents/ПриходнаяНакладная/Ext/ManagerModule.bsl";
+        let result = parse_module_path(path);
+        assert_eq!(
+            result,
+            Some((
+                ModulePathType::Document,
+                "ПриходнаяНакладная".to_string(),
+                ModuleFileKind::Manager,
+            )),
+        );
+
+        let object_path = "Documents/ПриходнаяНакладная/Ext/ObjectModule.bsl";
+        assert_eq!(
+            parse_module_path(object_path),
+            Some((
+                ModulePathType::Document,
+                "ПриходнаяНакладная".to_string(),
+                ModuleFileKind::Object,
+            )),
+        );
+    }
+
+    #[test]
+    fn test_parse_catalog_path() {
+        let path = "Catalogs/Номенклатура/Ext/ManagerModule.bsl";
+        let result = parse_module_path(path);
+        assert_eq!(
+            result,
+            Some((ModulePathType::Catalog, "Номенклатура".to_string(), ModuleFileKind::Manager,)),
+        );
+    }
+
+    #[test]
+    fn test_parse_module_path_with_absolute_documents_prefix() {
+        let path = "/Users/test/Documents/git/project/Catalogs/Справочник1/Ext/ObjectModule.bsl";
+        let result = parse_module_path(path);
+        assert_eq!(
+            result,
+            Some((ModulePathType::Catalog, "Справочник1".to_string(), ModuleFileKind::Object,)),
+        );
+    }
+
+    #[test]
+    fn test_parse_information_register_path() {
+        let manager_path = "InformationRegisters/Test/Ext/ManagerModule.bsl";
+        assert_eq!(
+            parse_module_path(manager_path),
+            Some((
+                ModulePathType::InformationRegister,
+                "Test".to_string(),
+                ModuleFileKind::Manager,
+            )),
+        );
+
+        let recordset_path = "InformationRegisters/Test/Ext/RecordSetModule.bsl";
+        assert_eq!(
+            parse_module_path(recordset_path),
+            Some((
+                ModulePathType::InformationRegister,
+                "Test".to_string(),
+                ModuleFileKind::RecordSet,
+            )),
+        );
+    }
+
+    #[test]
+    fn test_parse_russian_path() {
+        let path = "ОбщиеМодули/СтандартныеПодсистемыСервер/Ext/Module.bsl";
+        let result = parse_module_path(path);
+        assert_eq!(
+            result,
+            Some((
+                ModulePathType::CommonModule,
+                "СтандартныеПодсистемыСервер".to_string(),
+                ModuleFileKind::Common,
+            )),
+        );
+    }
+
+    #[test]
+    fn test_parse_object_module_path() {
+        let cat = "Catalogs/Справочник1/Ext/ObjectModule.bsl";
+        assert_eq!(
+            parse_module_path(cat),
+            Some((ModulePathType::Catalog, "Справочник1".to_string(), ModuleFileKind::Object,)),
+        );
+        let doc = "Documents/Документ1/Ext/ObjectModule.bsl";
+        assert_eq!(
+            parse_module_path(doc),
+            Some((ModulePathType::Document, "Документ1".to_string(), ModuleFileKind::Object,)),
+        );
+    }
+
+    #[test]
+    fn test_resolve_object_module_returns_file_id() {
+        let file_id = FileId::from_raw(99);
+        let path = "Catalogs/Справочник1/Ext/ObjectModule.bsl";
+        let index = ModuleIndex::build_from_paths([(file_id, path)].into_iter());
+        assert_eq!(index.object_module_count(), 1);
+        assert_eq!(
+            index.resolve_object_module(MdoType::Catalog, &Name::new("Справочник1")),
+            Some(file_id),
+        );
+        assert_eq!(index.resolve_object_module(MdoType::Document, &Name::new("Справочник1")), None,);
+    }
+
+    #[test]
+    fn test_parse_record_set_module_path() {
+        let info = "InformationRegisters/РегистрСведений1/Ext/RecordSetModule.bsl";
+        assert_eq!(
+            parse_module_path(info),
+            Some((
+                ModulePathType::InformationRegister,
+                "РегистрСведений1".to_string(),
+                ModuleFileKind::RecordSet,
+            )),
+        );
+        let acc = "AccumulationRegisters/РегистрНакопления1/Ext/RecordSetModule.bsl";
+        assert_eq!(
+            parse_module_path(acc),
+            Some((
+                ModulePathType::AccumulationRegister,
+                "РегистрНакопления1".to_string(),
+                ModuleFileKind::RecordSet,
+            )),
+        );
+    }
+
+    #[test]
+    fn test_resolve_record_set_module_returns_file_id() {
+        let file_id = FileId::from_raw(101);
+        let path = "InformationRegisters/РегистрСведений1/Ext/RecordSetModule.bsl";
+        let index = ModuleIndex::build_from_paths([(file_id, path)].into_iter());
+        assert_eq!(index.record_set_module_count(), 1);
+        assert_eq!(index.manager_count(), 0);
+        assert_eq!(index.object_module_count(), 0);
+        assert_eq!(
+            index.resolve_record_set_module(
+                MdoType::InformationRegister,
+                &Name::new("РегистрСведений1")
+            ),
+            Some(file_id),
+        );
+        assert_eq!(
+            index.resolve_record_set_module(
+                MdoType::AccumulationRegister,
+                &Name::new("РегистрСведений1")
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn test_form_module_remains_unindexed() {
+        let form = FileId::from_raw(77);
+        let cmd = FileId::from_raw(78);
+        let index = ModuleIndex::build_from_paths(
+            [
+                (form, "Documents/Документ1/Forms/ФормаДокумента/Ext/FormModule.bsl"),
+                (cmd, "Catalogs/Справочник1/Commands/КомандаКаталога/Ext/CommandModule.bsl"),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(index.object_module_count(), 0);
+        assert_eq!(index.manager_count(), 0);
+        assert_eq!(index.common_module_count(), 0);
+        assert_eq!(index.record_set_module_count(), 0);
+    }
+
+    #[test]
+    fn parse_form_module_path_object_form() {
+        let path = "Catalogs/Контрагенты/Forms/ФормаЭлемента/Ext/Form/Module.bsl";
+        assert_eq!(
+            parse_form_module_path(path),
+            Some(FormKey {
+                owner: Some((MdoType::Catalog, "Контрагенты".to_string())),
+                form_name: "ФормаЭлемента".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn parse_form_module_path_common_form() {
+        let path = "CommonForms/НастройкиПрограммы/Ext/Form/Module.bsl";
+        assert_eq!(
+            parse_form_module_path(path),
+            Some(FormKey {
+                owner: None, form_name: "НастройкиПрограммы".to_string()
+            }),
+        );
+        let localized = "ОбщиеФормы/НастройкиПрограммы/Ext/Form/Module.bsl";
+        assert_eq!(
+            parse_form_module_path(localized),
+            Some(FormKey {
+                owner: None, form_name: "НастройкиПрограммы".to_string()
+            }),
+        );
+    }
+
+    #[test]
+    fn parse_form_module_path_with_absolute_prefix() {
+        let path = "/Users/x/project/Documents/Заказ/Forms/ФормаДокумента/Ext/Form/Module.bsl";
+        assert_eq!(
+            parse_form_module_path(path),
+            Some(FormKey {
+                owner: Some((MdoType::Document, "Заказ".to_string())),
+                form_name: "ФормаДокумента".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn parse_form_module_path_rejects_non_form_modules() {
+        // Manager/object/common modules are not forms.
+        assert_eq!(parse_form_module_path("Catalogs/Х/Ext/ManagerModule.bsl"), None);
+        assert_eq!(parse_form_module_path("CommonModules/Х/Ext/Module.bsl"), None);
+        // The legacy ordinary-form `FormModule.bsl` shape (no `Ext/Form/Module.bsl`)
+        // does not load form metadata, so it is not a graph form module either.
+        assert_eq!(parse_form_module_path("Documents/Х/Forms/Ф/Ext/FormModule.bsl"), None,);
+    }
+
+    #[test]
+    fn test_resolve_common_module() {
+        let mut index = ModuleIndex::new();
+        let file_id = FileId::from_raw(42);
+        index.common_modules.insert("общегоназначения".to_string(), file_id);
+
+        let name = Name::new("ОбщегоНазначения");
+        assert_eq!(index.resolve_common_module(&name), Some(file_id));
+    }
+
+    #[test]
+    fn test_resolve_external_ref() {
+        let mut index = ModuleIndex::new();
+        let file_id = FileId::from_raw(42);
+        index.common_modules.insert("общегоназначения".to_string(), file_id);
+
+        let external_ref = ExternalRef::QualifiedCall {
+            receiver: Name::new("ОбщегоНазначения"),
+            method: Name::new("СообщитьПользователю"),
+            range: syntax::MODULE_RANGE,
+        };
+
+        assert_eq!(index.resolve(&external_ref), Some(file_id));
+    }
+}

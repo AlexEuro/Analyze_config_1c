@@ -1,0 +1,155 @@
+pub fn file_path_to_module_path(rel_path: &str) -> String {
+    let path = rel_path.replace('\\', "/");
+    let parts: Vec<&str> = path.split('/').collect();
+
+    if parts.is_empty() {
+        return rel_path.to_owned();
+    }
+
+    let mut result_parts = Vec::new();
+
+    let mut i = 0;
+    while i < parts.len() {
+        if let Some(ru_type) = metadata_type_ru(parts[i]) {
+            result_parts.push(ru_type.to_owned());
+            if i + 1 < parts.len() && parts[i + 1] != "Ext" {
+                result_parts.push(parts[i + 1].to_owned());
+                i += 2;
+
+                if i < parts.len() && parts[i] == "Forms" && i + 1 < parts.len() {
+                    result_parts.push("Форма".to_owned());
+                    result_parts.push(parts[i + 1].to_owned());
+                    i += 2;
+                }
+                if i < parts.len() && parts[i] == "Commands" && i + 1 < parts.len() {
+                    result_parts.push("Команда".to_owned());
+                    result_parts.push(parts[i + 1].to_owned());
+                    i += 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(&last) = parts.last() {
+        if let Some(module_type) = module_type_ru(last) {
+            result_parts.push(module_type.to_owned());
+        }
+    }
+
+    if result_parts.is_empty() {
+        return rel_path.to_owned();
+    }
+
+    result_parts.join(".")
+}
+
+fn metadata_type_ru(dir_name: &str) -> Option<&'static str> {
+    match dir_name {
+        "Documents" => Some("Документ"),
+        "Catalogs" => Some("Справочник"),
+        "CommonModules" => Some("ОбщийМодуль"),
+        "DataProcessors" => Some("Обработка"),
+        "Reports" => Some("Отчет"),
+        "InformationRegisters" => Some("РегистрСведений"),
+        "AccumulationRegisters" => Some("РегистрНакопления"),
+        "AccountingRegisters" => Some("РегистрБухгалтерии"),
+        "CalculationRegisters" => Some("РегистрРасчета"),
+        "Enums" => Some("Перечисление"),
+        "Constants" => Some("Константа"),
+        "ChartsOfCharacteristicTypes" => Some("ПланВидовХарактеристик"),
+        "ChartsOfAccounts" => Some("ПланСчетов"),
+        "ChartsOfCalculationTypes" => Some("ПланВидовРасчета"),
+        "BusinessProcesses" => Some("БизнесПроцесс"),
+        "Tasks" => Some("Задача"),
+        "ExchangePlans" => Some("ПланОбмена"),
+        "WebServices" => Some("WebСервис"),
+        "HTTPServices" => Some("HTTPСервис"),
+        "FilterCriteria" => Some("КритерийОтбора"),
+        "SettingsStorages" => Some("ХранилищеНастроек"),
+        "FunctionalOptions" => Some("ФункциональнаяОпция"),
+        "CommonForms" => Some("ОбщаяФорма"),
+        "CommonCommands" => Some("ОбщаяКоманда"),
+        "SessionParameters" => Some("ПараметрСеанса"),
+        "Sequences" => Some("Последовательность"),
+        "DocumentJournals" => Some("ЖурналДокументов"),
+        _ => None,
+    }
+}
+
+fn module_type_ru(file_name: &str) -> Option<&'static str> {
+    match file_name {
+        "ObjectModule.bsl" => Some("МодульОбъекта"),
+        "ManagerModule.bsl" => Some("МодульМенеджера"),
+        "FormModule.bsl" => Some("МодульФормы"),
+        "Module.bsl" => Some("Модуль"),
+        "CommandModule.bsl" => Some("МодульКоманды"),
+        "RecordSetModule.bsl" => Some("МодульНабораЗаписей"),
+        "ValueManagerModule.bsl" => Some("МодульМенеджераЗначения"),
+        "SessionModule.bsl" => Some("МодульСеанса"),
+        "ExternalConnectionModule.bsl" => Some("МодульВнешнегоСоединения"),
+        "ManagedApplicationModule.bsl" => Some("МодульУправляемогоПриложения"),
+        "OrdinaryApplicationModule.bsl" => Some("МодульОбычногоПриложения"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_object_module() {
+        assert_eq!(
+            file_path_to_module_path("Documents/Реализация/Ext/ObjectModule.bsl"),
+            "Документ.Реализация.МодульОбъекта"
+        );
+    }
+
+    #[test]
+    fn common_module() {
+        assert_eq!(
+            file_path_to_module_path("CommonModules/ОбщийМодульСервер/Ext/Module.bsl"),
+            "ОбщийМодуль.ОбщийМодульСервер.Модуль"
+        );
+    }
+
+    #[test]
+    fn catalog_manager() {
+        assert_eq!(
+            file_path_to_module_path("Catalogs/Номенклатура/Ext/ManagerModule.bsl"),
+            "Справочник.Номенклатура.МодульМенеджера"
+        );
+    }
+
+    #[test]
+    fn form_module() {
+        assert_eq!(
+            file_path_to_module_path(
+                "Documents/Реализация/Forms/ФормаДокумента/Ext/Form/Module.bsl"
+            ),
+            "Документ.Реализация.Форма.ФормаДокумента.Модуль"
+        );
+    }
+
+    #[test]
+    fn register_module() {
+        assert_eq!(
+            file_path_to_module_path("InformationRegisters/ОстаткиТоваров/Ext/RecordSetModule.bsl"),
+            "РегистрСведений.ОстаткиТоваров.МодульНабораЗаписей"
+        );
+    }
+
+    #[test]
+    fn unknown_path_returned_as_is() {
+        assert_eq!(file_path_to_module_path("some/random/path.bsl"), "some/random/path.bsl");
+    }
+
+    #[test]
+    fn windows_path_separators() {
+        assert_eq!(
+            file_path_to_module_path("Documents\\Реализация\\Ext\\ObjectModule.bsl"),
+            "Документ.Реализация.МодульОбъекта"
+        );
+    }
+}

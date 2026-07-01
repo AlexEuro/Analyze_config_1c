@@ -1,0 +1,612 @@
+use crate::define_metadata;
+use crate::metadata::*;
+use crate::utils::platform_event_handlers::is_platform_event_handler;
+use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
+use hir::{Expr, ModItem};
+use ide_db::TextRange;
+use rustc_hash::FxHashSet;
+use stdx::case::CaseExt;
+
+pub const METADATA: DiagnosticMetadata = define_metadata! {
+    diagnostic_type: DiagnosticType::CodeSmell,
+    severity: DiagnosticSeverityLevel::Major,
+    scope: DiagnosticScope::Os,
+    modules: &[],
+    minutes_to_fix: 5,
+    activated_by_default: true,
+    compatibility_mode: DiagnosticCompatibilityMode::Undefined,
+    tags: &[MetadataTag::Design, MetadataTag::Unused],
+    can_locate_on_project: false,
+    extra_min_for_complexity: 0.0,
+    lsp_severity_override: "",
+};
+
+const DEFAULT_ATTACHABLE_PREFIXES: &str = "подключаемый_,attachable_";
+
+pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+    let code = DiagnosticCode::UnusedParameters;
+
+    if ctx.is_disabled_with_metadata(code) {
+        return vec![];
+    }
+
+    let attachable_prefixes_str = ctx
+        .config
+        .get_string(code, "attachableMethodPrefixes")
+        .unwrap_or(DEFAULT_ATTACHABLE_PREFIXES);
+
+    let attachable_prefixes: Vec<String> = attachable_prefixes_str
+        .split(',')
+        .map(|s| s.trim().fold_lower())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut diagnostics = Vec::new();
+
+    let module_bodies = ctx.module_bodies();
+    let item_tree = ctx.item_tree();
+
+    let metadata = ctx.module_metadata();
+    let mut fixed_signature_handlers: FxHashSet<String> = FxHashSet::default();
+    if let Some(ref form) = metadata.form {
+        for handler in form.event_handlers() {
+            fixed_signature_handlers.insert(handler.handler_name.fold_lower());
+        }
+        for handler in form.command_handlers() {
+            fixed_signature_handlers.insert(handler.fold_lower());
+        }
+    }
+    if let Some(ref http_service) = metadata.http_service {
+        for (_, method) in http_service.all_methods() {
+            if !method.is_handler_empty() {
+                fixed_signature_handlers.insert(method.handler().fold_lower());
+            }
+        }
+    }
+
+    let module_id = hir::ModuleId::new(ctx.file_id);
+    let summary = ctx.call_summary(module_id);
+    for reg in &summary.notify_regs {
+        // A callback handled in the current module (or whose receiver we cannot
+        // classify) keeps the platform-fixed signature, so its parameters are not
+        // "unused". A handler resolved to another module is checked there instead.
+        if matches!(reg.target, hir::NotifyTarget::ThisObject | hir::NotifyTarget::Unsupported) {
+            fixed_signature_handlers.insert(reg.callback_name.as_str().fold_lower());
+        }
+    }
+
+    for (local_id, _) in module_bodies.iter_bodies() {
+        if let Some(name) = get_method_name(&item_tree, local_id) {
+            let lower = name.fold_lower();
+            if attachable_prefixes.iter().any(|prefix| lower.starts_with(prefix)) {
+                fixed_signature_handlers.insert(lower);
+            }
+        }
+    }
+
+    for (local_id, body) in module_bodies.iter_bodies() {
+        let method_name = get_method_name(&item_tree, local_id);
+
+        diagnostics.extend(check_method(
+            local_id,
+            body,
+            method_name.as_deref(),
+            &module_bodies,
+            &fixed_signature_handlers,
+            code,
+            ctx,
+        ));
+    }
+
+    diagnostics
+}
+
+fn get_method_name(item_tree: &hir::ItemTree, local_id: u32) -> Option<String> {
+    let items = item_tree.top_level_items();
+    let item = items.get(local_id as usize)?;
+    match item {
+        ModItem::Procedure(idx) => Some(item_tree.procedure(*idx).name.as_str().to_string()),
+        ModItem::Function(idx) => Some(item_tree.function(*idx).name.as_str().to_string()),
+        ModItem::Variable(_) => None,
+    }
+}
+
+fn check_method(
+    local_id: u32,
+    body: &hir::Body,
+    method_name: Option<&str>,
+    module_bodies: &hir::ModuleBodies,
+    fixed_signature_handlers: &FxHashSet<String>,
+    code: DiagnosticCode,
+    ctx: &DiagnosticsContext,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+
+    if body.params().next().is_none() {
+        return diagnostics;
+    }
+
+    if is_empty_body(body) {
+        return diagnostics;
+    }
+
+    if method_name.is_some_and(is_platform_event_handler) {
+        return diagnostics;
+    }
+
+    if method_name.is_some_and(|name| fixed_signature_handlers.contains(&name.fold_lower())) {
+        return diagnostics;
+    }
+
+    let source_map = match module_bodies.source_map(local_id) {
+        Some(sm) => sm,
+        None => return diagnostics,
+    };
+
+    let used_names = collect_used_identifiers(body);
+
+    for param_id in body.params() {
+        let binding = body.binding(param_id);
+        let param_name = binding.name.as_str();
+        let param_name_lower = param_name.fold_lower();
+
+        if !used_names.contains(&param_name_lower) {
+            if let Some(range) = source_map.binding_range(param_id) {
+                diagnostics.push(create_diagnostic(param_name, range, code, ctx));
+            }
+        }
+    }
+
+    diagnostics
+}
+
+fn collect_used_identifiers(body: &hir::Body) -> FxHashSet<String> {
+    let mut used = FxHashSet::default();
+
+    for (_, expr) in body.exprs_iter() {
+        if let Expr::Path(name) = expr {
+            used.insert(name.as_str().fold_lower());
+        }
+    }
+
+    used
+}
+
+fn is_empty_body(body: &hir::Body) -> bool {
+    body.body_stmts().next().is_none()
+}
+
+fn create_diagnostic(
+    name: &str,
+    range: TextRange,
+    code: DiagnosticCode,
+    ctx: &DiagnosticsContext,
+) -> Diagnostic {
+    Diagnostic {
+        code,
+        message: format!("Уберите неиспользуемый параметр \"{}\"", name),
+        severity: ctx.severity(code),
+        range,
+        tags: ctx.tags(code),
+        fixes: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_utils::check_diagnostics_snapshot_for;
+    use crate::DiagnosticCode;
+    use expect_test::expect;
+    #[test]
+    fn test_unused_parameter() {
+        let code = r#"Процедура ВсеПлохо(А1, Знач Б1 = Ложь)
+    ВызовМетода(А1);
+КонецПроцедуры"#;
+
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UnusedParameters,
+            expect![[r#"
+            UnusedParameters @ 1:29..1:31
+              message: Уберите неиспользуемый параметр "Б1"
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn test_unused_parameter_export() {
+        let code = r#"Процедура ВсеПлохоИЭкспорт(А2, Знач Б2 = Ложь) Экспорт
+    Вызов(А2);
+КонецПроцедуры"#;
+
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UnusedParameters,
+            expect![[r#"
+            UnusedParameters @ 1:37..1:39
+              message: Уберите неиспользуемый параметр "Б2"
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn test_all_parameters_used() {
+        let code = r#"Процедура ВсеХорошо(А3, Б3)
+    Б3 = А3 + 1;
+КонецПроцедуры"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_empty_body_no_diagnostic() {
+        let code = r#"Процедура Просто(А) Экспорт
+КонецПроцедуры"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_oncreate_handler_no_diagnostic() {
+        let code = r#"Процедура ПриСозданииОбъекта(Отказ)
+    Если ЧтоТо Тогда
+    КонецЕсли;
+КонецПроцедуры"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_platform_event_handler_no_diagnostic() {
+        let code = r#"Процедура ПриЗаписи(Отказ)
+    Если ЧтоТо Тогда
+    КонецЕсли;
+КонецПроцедуры"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_parameter_used_in_field_access() {
+        let code = r#"Процедура ВсеХорошо(Объект, Объект2, Объект3)
+    Объект.Поле = 1;
+    Объект2.Поле.Метод(2);
+    Чтото[Объект3];
+КонецПроцедуры"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_detects_unused_parameters_in_fixture() {
+        let code = r#"Процедура ВсеПлохо(А1, Знач Б1 = Ложь) // Параметр Б
+    ВызовМетода(А1);
+КонецПроцедуры
+
+Процедура ВсеПлохоИЭкспорт(А2, Знач Б2 = Ложь) Экспорт
+    Вызов(А2);
+КонецПроцедуры
+
+Процедура ВсеХорошо(А3, Б3)
+    //Если А3 Тогда
+    Б3 = А3 + 1;
+    //КонецЕсли;
+КонецПроцедуры
+
+Процедура Просто(А) Экспорт
+КонецПроцедуры
+
+Процедура ПриСозданииОбъекта(Отказ)
+    Если ЧтоТо Тогда
+    КонецЕсли;
+КонецПроцедуры
+
+Процедура ВсеХорошо(Объект, Объект2, Объект3)
+    Объект.Поле = 1;
+    Объект2.Поле.Метод(2);
+    Чтото[Объект3];
+КонецПроцедуры
+
+Процедура нпе( , знач "")
+    Объект.Поле = 1;
+КонецПроцедуры
+"#;
+
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UnusedParameters,
+            expect![[r#"
+            UnusedParameters @ 1:29..1:31
+              message: Уберите неиспользуемый параметр "Б1"
+              severity: Warning
+            UnusedParameters @ 5:37..5:39
+              message: Уберите неиспользуемый параметр "Б2"
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn test_form_element_event_handler_no_diagnostic() {
+        use std::sync::Arc;
+
+        let code = r#"&НаКлиенте
+Процедура СписокПриАктивизацииСтроки(Элемент)
+    Если ЧтоТо Тогда
+    КонецЕсли;
+КонецПроцедуры
+"#;
+
+        let form_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+    <ChildItems>
+        <Table name="Список" id="1">
+            <Events>
+                <Event name="OnActivateRow">СписокПриАктивизацииСтроки</Event>
+            </Events>
+        </Table>
+    </ChildItems>
+</Form>"#;
+
+        let form = bsl_metadata::xml_parser::parse_form_xml(form_xml).unwrap();
+
+        let metadata = hir::ModuleMetadata {
+            module_type: bsl_metadata::ModuleType::FormModule,
+            execution_context: None,
+            common_module: None,
+            mdo: None,
+            register: None,
+            form: Some(Arc::new(form)),
+            http_service: None,
+            web_service: None,
+            integration_service: None,
+        };
+
+        let diagnostics =
+            crate::test_utils::check_metadata_diagnostic(metadata, code, |_metadata, ctx| {
+                super::check(ctx)
+            });
+        let unused: Vec<_> =
+            diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedParameters).collect();
+
+        assert_eq!(unused.len(), 0);
+    }
+
+    #[test]
+    fn test_http_service_handler_no_diagnostic() {
+        use std::sync::Arc;
+
+        let code = r#"Функция ЗапросPOST(Запрос)
+    Возврат Новый HTTPСервисОтвет(200);
+КонецФункции
+"#;
+
+        let http_service = bsl_metadata::HTTPServiceBuilder::new()
+            .name("TestService")
+            .root_url("test")
+            .add_url_template(
+                bsl_metadata::HTTPServiceURLTemplateBuilder::new()
+                    .name("Запрос")
+                    .template("/query")
+                    .add_method(
+                        bsl_metadata::HTTPServiceMethodBuilder::new()
+                            .name("POST")
+                            .http_method("POST")
+                            .handler("ЗапросPOST")
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build();
+
+        let metadata = hir::ModuleMetadata {
+            module_type: bsl_metadata::ModuleType::HTTPServiceModule,
+            execution_context: None,
+            common_module: None,
+            mdo: None,
+            register: None,
+            form: None,
+            http_service: Some(Arc::new(http_service)),
+            web_service: None,
+            integration_service: None,
+        };
+
+        let diagnostics =
+            crate::test_utils::check_metadata_diagnostic(metadata, code, |_metadata, ctx| {
+                super::check(ctx)
+            });
+        let unused: Vec<_> =
+            diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedParameters).collect();
+
+        assert_eq!(unused.len(), 0);
+    }
+
+    #[test]
+    fn test_platform_handler_after_var_def() {
+        let code = r#"Перем МояПеременная;
+
+Процедура ПриЗаписи(Отказ)
+    Если ЧтоТо Тогда
+    КонецЕсли;
+КонецПроцедуры
+"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_attachable_method_no_diagnostic() {
+        let code = r#"&НаКлиенте
+Процедура Подключаемый_ПродолжитьВыполнениеКомандыНаСервере(ПараметрыВыполнения, ДополнительныеПараметры) Экспорт
+    ВыполнитьКомандуНаСервере(ПараметрыВыполнения);
+КонецПроцедуры
+"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_attachable_method_english_no_diagnostic() {
+        let code = r#"&AtClient
+Procedure Attachable_ContinueCommandExecutionAtServer(ExecutionParameters, AdditionalParameters) Export
+    ExecuteCommandAtServer(ExecutionParameters);
+EndProcedure
+"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_non_attachable_still_flags_unused() {
+        let code = r#"Процедура ОбычнаяПроцедура(Параметр1, Параметр2) Экспорт
+    Вызов(Параметр1);
+КонецПроцедуры
+"#;
+
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UnusedParameters,
+            expect![[r#"
+            UnusedParameters @ 1:39..1:48
+              message: Уберите неиспользуемый параметр "Параметр2"
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn test_notify_description_callback_no_diagnostic() {
+        let code = r#"&НаКлиенте
+Процедура СоздатьНаОснованииАктУПД()
+    ОписаниеОповещения = Новый ОписаниеОповещения("ПослеВыбораОснования", ЭтотОбъект);
+    ТекущиеДанные.ПоказатьВыборЭлемента(ОписаниеОповещения, "Выбор");
+КонецПроцедуры
+
+&НаКлиенте
+Процедура ПослеВыбораОснования(ВыбранныйЭлемент, Параметры) Экспорт
+    Если ВыбранныйЭлемент <> Неопределено Тогда
+        Вызов(ВыбранныйЭлемент.Значение);
+    КонецЕсли;
+КонецПроцедуры
+"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_notify_description_english_no_diagnostic() {
+        let code = r#"&AtClient
+Procedure DoSomething()
+    Handler = New NotifyDescription("AfterSelection", ThisObject);
+EndProcedure
+
+&AtClient
+Procedure AfterSelection(SelectedItem, AdditionalParameters) Export
+    If SelectedItem <> Undefined Then
+        Call(SelectedItem.Value);
+    EndIf;
+EndProcedure
+"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_notify_description_cross_module_still_flags() {
+        let code = r#"&НаКлиенте
+Процедура Вызов()
+    Описание = Новый ОписаниеОповещения("Callback", КлиентскийМодуль);
+КонецПроцедуры
+
+&НаКлиенте
+Процедура Callback(Результат, ДопПараметры) Экспорт
+    Вызов(Результат);
+КонецПроцедуры
+"#;
+
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UnusedParameters,
+            expect![[r#"
+            UnusedParameters @ 7:31..7:43
+              message: Уберите неиспользуемый параметр "ДопПараметры"
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn test_notify_description_variable_arg_still_flags() {
+        let code = r#"&НаКлиенте
+Процедура Вызов()
+    ИмяМетода = "Callback";
+    Описание = Новый ОписаниеОповещения(ИмяМетода, ЭтотОбъект);
+КонецПроцедуры
+
+&НаКлиенте
+Процедура Callback(Результат, ДопПараметры) Экспорт
+    Вызов(Результат);
+КонецПроцедуры
+"#;
+
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UnusedParameters,
+            expect![[r#"
+            UnusedParameters @ 8:31..8:43
+              message: Уберите неиспользуемый параметр "ДопПараметры"
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn test_notify_description_dynamic_constructor() {
+        let code = r#"&НаКлиенте
+Процедура Вызов()
+    Описание = Новый("ОписаниеОповещения", "ПослеВыбора", ЭтотОбъект);
+КонецПроцедуры
+
+&НаКлиенте
+Процедура ПослеВыбора(Результат, ДопПараметры) Экспорт
+    Вызов(Результат);
+КонецПроцедуры
+"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_notify_description_in_module_level_code() {
+        let code = r#"Описание = Новый ОписаниеОповещения("ОбработчикЗавершения", ЭтотОбъект);
+
+&НаКлиенте
+Процедура ОбработчикЗавершения(Результат, ДопПараметры) Экспорт
+    Вызов(Результат);
+КонецПроцедуры
+"#;
+
+        check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedParameters, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_custom_attachable_prefixes() {
+        let code = r#"Процедура Обр_СобытиеФормы(Параметр1, Параметр2) Экспорт
+    Вызов(Параметр1);
+КонецПроцедуры
+"#;
+
+        let mut config = crate::DiagnosticsConfig::default();
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "attachableMethodPrefixes".to_string(),
+            serde_json::Value::String("обр_,handler_".to_string()),
+        );
+        config
+            .parameters
+            .insert(DiagnosticCode::UnusedParameters, serde_json::Value::Object(params));
+
+        let diagnostics =
+            crate::test_utils::check_hir_diagnostic_with_config(code, config, crate::diagnostics);
+        let unused: Vec<_> =
+            diagnostics.iter().filter(|d| d.code == DiagnosticCode::UnusedParameters).collect();
+
+        assert_eq!(unused.len(), 0);
+    }
+}

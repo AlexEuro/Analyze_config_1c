@@ -1,0 +1,21 @@
+[package]
+name = "metavision-mcp"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "metavision-mcp"
+path = "src/main.rs"
+
+[dependencies]
+mcp-server = { path = "../vendor/bsl-analyzer/crates/mcp-server" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+anyhow = "1"
+postgres = { version = "0.19", features = ["with-serde_json-1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rmcp = { version = "1.7", features = ["server", "macros", "transport-io"] }
+schemars = "1.2"
+urlencoding = "2.1"

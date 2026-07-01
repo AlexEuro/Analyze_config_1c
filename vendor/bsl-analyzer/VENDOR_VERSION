@@ -1,0 +1,4 @@
+﻿version=0.2.48
+source=F:\пг\bsl-analyzer
+synced_at=2026-06-24T14:23:40+03:00
+patches=rusqlite 0.40→0.39 (cfg_select stable toolchain compatibility)

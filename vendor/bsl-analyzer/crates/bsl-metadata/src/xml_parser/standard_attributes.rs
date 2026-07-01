@@ -1,0 +1,402 @@
+use bsl_platform::{
+    standard_attributes_for, AttrValueKind, MdoTemplateKind, ObjectView, PresenceCondition,
+    StandardAttrSpec, StandardKind,
+};
+
+use crate::metadata_object::{Attribute, AttributeType, MdoType};
+use crate::register::RegisterAttribute;
+
+use super::helpers::{
+    child_bool, child_text, child_u32, create_register_standard_attribute, find_child,
+};
+
+pub(crate) struct MdoProperties {
+    pub name: String,
+    pub code_length: Option<u32>,
+    pub code_type: Option<String>,
+    pub number_length: Option<u32>,
+    pub number_type: Option<String>,
+    pub description_length: Option<u32>,
+    pub hierarchical: bool,
+    pub owners: Vec<String>,
+    pub periodicity: Option<String>,
+    pub check_unique: bool,
+    pub code_series: Option<String>,
+    pub dependence_on_calculation_types: Option<String>,
+}
+
+impl MdoProperties {
+    pub(crate) fn from_node(props_node: roxmltree::Node<'_, '_>) -> Self {
+        let name = child_text(props_node, "Name").unwrap_or("").to_string();
+        let code_length = child_u32(props_node, "CodeLength");
+        let code_type = child_text(props_node, "CodeType").map(|s| s.to_string());
+        let number_length = child_u32(props_node, "NumberLength");
+        let number_type = child_text(props_node, "NumberType").map(|s| s.to_string());
+        let description_length = child_u32(props_node, "DescriptionLength");
+        let hierarchical = child_bool(props_node, "Hierarchical");
+        let check_unique = child_bool(props_node, "CheckUnique");
+        let periodicity =
+            child_text(props_node, "InformationRegisterPeriodicity").map(|s| s.to_string());
+        let code_series = child_text(props_node, "CodeSeries").map(|s| s.to_string());
+        let dependence_on_calculation_types =
+            child_text(props_node, "DependenceOnCalculationTypes").map(|s| s.to_string());
+
+        let owners = find_child(props_node, "Owners")
+            .map(|owners_node| {
+                owners_node
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "Item")
+                    .filter_map(|n| n.text())
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        MdoProperties {
+            name,
+            code_length,
+            code_type,
+            number_length,
+            number_type,
+            description_length,
+            hierarchical,
+            owners,
+            periodicity,
+            check_unique,
+            code_series,
+            dependence_on_calculation_types,
+        }
+    }
+
+    /// A chart of calculation types depends on calculation types — and so carries the
+    /// displacing/leading/base standard tabular sections and the `ПериодДействияБазовый`
+    /// standard attribute — unless its dependency is `DontUse` (НеЗависит).
+    pub(crate) fn depends_on_calculation_types(&self) -> bool {
+        self.dependence_on_calculation_types.as_deref().is_some_and(|dep| dep != "DontUse")
+    }
+}
+
+fn condition_satisfied(cond: PresenceCondition, p: &MdoProperties) -> bool {
+    match cond {
+        PresenceCondition::Always => true,
+        PresenceCondition::HasCode => p.code_length.is_some_and(|l| l > 0),
+        PresenceCondition::HasDescription => p.description_length.is_some_and(|l| l > 0),
+        PresenceCondition::HasNumber => p.number_length.is_some_and(|l| l > 0),
+        PresenceCondition::Hierarchical => p.hierarchical,
+        PresenceCondition::HasOwners => !p.owners.is_empty(),
+        PresenceCondition::IsPeriodic => {
+            p.periodicity.as_deref().unwrap_or("Nonperiodical") != "Nonperiodical"
+        }
+        PresenceCondition::DependsOnCalculationTypes => p.depends_on_calculation_types(),
+    }
+}
+
+/// `CodeType` / `NumberType` carry the localized-agnostic platform token `Number`
+/// (the alternative being `String`, the default).
+fn is_numeric_kind(kind: Option<&str>) -> bool {
+    kind == Some("Number")
+}
+
+/// An integer code/number has no fractional part; its digit count is the precision.
+fn numeric_attr_type(length: Option<u32>) -> AttributeType {
+    let precision = length.unwrap_or(0).min(u8::MAX as u32) as u8;
+    AttributeType::Number { precision, scale: 0 }
+}
+
+fn build_attr_type(spec: &StandardAttrSpec, p: &MdoProperties, mdo_type: MdoType) -> AttributeType {
+    match spec.value {
+        AttrValueKind::Boolean => AttributeType::Boolean,
+        AttrValueKind::DateTime => AttributeType::DateTime,
+        AttrValueKind::StringCodeOrDescription => {
+            let length = match spec.kind {
+                StandardKind::Code => p.code_length,
+                StandardKind::Description => p.description_length,
+                _ => None,
+            };
+            // A catalog's `Код` is `Строка` by default, but `CodeType = Number` makes it a
+            // `Число` — `ЧислоПрописью(Объект.Код, …)` is well-typed only in that case.
+            if spec.kind == StandardKind::Code && is_numeric_kind(p.code_type.as_deref()) {
+                numeric_attr_type(length)
+            } else {
+                AttributeType::String { length }
+            }
+        }
+        // A document's `Номер` follows `NumberType` the same way `Код` follows `CodeType`.
+        AttrValueKind::StringNumber => {
+            if is_numeric_kind(p.number_type.as_deref()) {
+                numeric_attr_type(p.number_length)
+            } else {
+                AttributeType::String { length: p.number_length }
+            }
+        }
+        AttrValueKind::StringUnbounded => AttributeType::String { length: None },
+        AttrValueKind::NumberLineNumber => AttributeType::Number { precision: 10, scale: 0 },
+        AttrValueKind::SelfRef => AttributeType::Ref { mdo_type, name: p.name.clone() },
+        AttrValueKind::OwnerRef => owner_attr_type(&p.owners),
+        AttrValueKind::AnyDocumentRef => {
+            AttributeType::AnyObjectRef { mdo_type: MdoType::Document }
+        }
+        AttrValueKind::TypeDescription => AttributeType::PlatformNamed("ОписаниеТипов".to_string()),
+        AttrValueKind::Unknown => AttributeType::Unknown,
+    }
+}
+
+fn build_attribute(spec: &StandardAttrSpec, p: &MdoProperties, mdo_type: MdoType) -> Attribute {
+    Attribute {
+        name: spec.kind.russian_name().to_string(),
+        name_en: Some(spec.kind.english_name().to_string()),
+        attr_type: build_attr_type(spec, p, mdo_type),
+    }
+}
+
+fn add_standard_attributes_from_spec(
+    attributes: &mut Vec<Attribute>,
+    properties: &MdoProperties,
+    mdo_type: MdoType,
+    template: MdoTemplateKind,
+    view: ObjectView,
+) {
+    for spec in standard_attributes_for(template, view) {
+        if !condition_satisfied(spec.condition, properties) {
+            continue;
+        }
+        attributes.push(build_attribute(spec, properties, mdo_type));
+    }
+}
+
+pub(crate) fn add_register_common_attrs(
+    attributes: &mut Vec<RegisterAttribute>,
+    object_name: &str,
+    mdo_type: MdoType,
+) {
+    use crate::metadata_object::StandardAttributeKind;
+    attributes.push(create_register_standard_attribute(
+        &StandardAttributeKind::Active,
+        mdo_type,
+        object_name,
+    ));
+    attributes.push(create_register_standard_attribute(
+        &StandardAttributeKind::LineNumber,
+        mdo_type,
+        object_name,
+    ));
+    attributes.push(create_register_standard_attribute(
+        &StandardAttributeKind::Recorder,
+        mdo_type,
+        object_name,
+    ));
+}
+
+pub(crate) fn add_register_period_attr(
+    attributes: &mut Vec<RegisterAttribute>,
+    object_name: &str,
+    mdo_type: MdoType,
+    periodicity: Option<&str>,
+) {
+    use crate::metadata_object::StandardAttributeKind;
+    let should_add_period = match mdo_type {
+        MdoType::InformationRegister => periodicity.unwrap_or("Nonperiodical") != "Nonperiodical",
+        MdoType::AccumulationRegister => true,
+        MdoType::AccountingRegister | MdoType::CalculationRegister => false,
+        _ => false,
+    };
+
+    if should_add_period {
+        attributes.push(create_register_standard_attribute(
+            &StandardAttributeKind::Period,
+            mdo_type,
+            object_name,
+        ));
+    }
+}
+
+pub(crate) fn add_information_register_standard_attrs(
+    attributes: &mut Vec<RegisterAttribute>,
+    object_name: &str,
+    periodicity: Option<&str>,
+) {
+    add_register_common_attrs(attributes, object_name, MdoType::InformationRegister);
+    add_register_period_attr(attributes, object_name, MdoType::InformationRegister, periodicity);
+}
+
+pub(crate) fn add_accumulation_register_standard_attrs(
+    attributes: &mut Vec<RegisterAttribute>,
+    object_name: &str,
+) {
+    add_register_common_attrs(attributes, object_name, MdoType::AccumulationRegister);
+    add_register_period_attr(attributes, object_name, MdoType::AccumulationRegister, None);
+}
+
+pub(crate) fn add_catalog_standard_attributes(
+    attributes: &mut Vec<Attribute>,
+    properties: &MdoProperties,
+    mdo_type: MdoType,
+) {
+    add_standard_attributes_from_spec(
+        attributes,
+        properties,
+        mdo_type,
+        MdoTemplateKind::Catalog,
+        ObjectView::Object,
+    );
+}
+
+pub(crate) fn add_document_standard_attributes(
+    attributes: &mut Vec<Attribute>,
+    properties: &MdoProperties,
+    mdo_type: MdoType,
+) {
+    add_standard_attributes_from_spec(
+        attributes,
+        properties,
+        mdo_type,
+        MdoTemplateKind::Document,
+        ObjectView::Object,
+    );
+}
+
+pub(crate) fn add_business_process_standard_attributes(
+    attributes: &mut Vec<Attribute>,
+    properties: &MdoProperties,
+    mdo_type: MdoType,
+) {
+    add_standard_attributes_from_spec(
+        attributes,
+        properties,
+        mdo_type,
+        MdoTemplateKind::BusinessProcess,
+        ObjectView::Object,
+    );
+}
+
+pub(crate) fn add_task_standard_attributes(
+    attributes: &mut Vec<Attribute>,
+    properties: &MdoProperties,
+    mdo_type: MdoType,
+) {
+    add_standard_attributes_from_spec(
+        attributes,
+        properties,
+        mdo_type,
+        MdoTemplateKind::Task,
+        ObjectView::Object,
+    );
+}
+
+pub(crate) fn add_exchange_plan_standard_attributes(
+    attributes: &mut Vec<Attribute>,
+    properties: &MdoProperties,
+    mdo_type: MdoType,
+) {
+    add_standard_attributes_from_spec(
+        attributes,
+        properties,
+        mdo_type,
+        MdoTemplateKind::ExchangePlan,
+        ObjectView::Object,
+    );
+}
+
+pub(crate) fn add_chart_of_characteristic_types_standard_attributes(
+    attributes: &mut Vec<Attribute>,
+    properties: &MdoProperties,
+    mdo_type: MdoType,
+) {
+    add_standard_attributes_from_spec(
+        attributes,
+        properties,
+        mdo_type,
+        MdoTemplateKind::ChartOfCharacteristicTypes,
+        ObjectView::Object,
+    );
+}
+
+pub(crate) fn add_chart_of_calculation_types_standard_attributes(
+    attributes: &mut Vec<Attribute>,
+    properties: &MdoProperties,
+    mdo_type: MdoType,
+) {
+    add_standard_attributes_from_spec(
+        attributes,
+        properties,
+        mdo_type,
+        MdoTemplateKind::ChartOfCalculationTypes,
+        ObjectView::Object,
+    );
+}
+
+pub(crate) fn add_chart_of_accounts_standard_attributes(
+    attributes: &mut Vec<Attribute>,
+    properties: &MdoProperties,
+    mdo_type: MdoType,
+) {
+    add_standard_attributes_from_spec(
+        attributes,
+        properties,
+        mdo_type,
+        MdoTemplateKind::ChartOfAccounts,
+        ObjectView::Object,
+    );
+    // `Вид` and `Забалансовый` are standard chart-of-accounts fields, but they are
+    // deliberately NOT StandardAttributeKind members: `is_standard_attribute_name`
+    // is a name-only global set, and «Вид» is a common user attribute name on other
+    // objects — listing it there would hide those user attributes from every
+    // standard-name filter (graph catalog, SDBL scope builder).
+    attributes.push(Attribute {
+        name: "Вид".to_string(),
+        name_en: Some("Type".to_string()),
+        attr_type: AttributeType::PlatformNamed("ВидСчета".to_string()),
+    });
+    attributes.push(Attribute {
+        name: "Забалансовый".to_string(),
+        name_en: Some("OffBalance".to_string()),
+        attr_type: AttributeType::Boolean,
+    });
+}
+
+pub(crate) fn add_information_register_standard_attributes_as_attrs(
+    attributes: &mut Vec<Attribute>,
+    properties: &MdoProperties,
+    mdo_type: MdoType,
+) {
+    add_standard_attributes_from_spec(
+        attributes,
+        properties,
+        mdo_type,
+        MdoTemplateKind::InformationRegister,
+        ObjectView::Object,
+    );
+}
+
+fn owner_attr_type(owners: &[String]) -> AttributeType {
+    let types = parse_owner_types(owners);
+    match types.len() {
+        0 => AttributeType::Unknown,
+        1 => types.into_iter().next().unwrap(),
+        _ => AttributeType::Composite { types },
+    }
+}
+
+fn parse_owner_types(items: &[String]) -> Vec<AttributeType> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let parts: Vec<&str> = item.split('.').collect();
+            if parts.len() != 2 {
+                tracing::warn!(value = %item, "Invalid owner format, expected Type.Name");
+                return None;
+            }
+
+            let type_str = parts[0];
+            let name = parts[1].to_string();
+
+            match type_str.parse::<MdoType>() {
+                Ok(mdo_type) => Some(AttributeType::Ref { mdo_type, name }),
+                Err(e) => {
+                    tracing::warn!(type_str = %type_str, error = %e, "Unknown MDO type in owner");
+                    None
+                }
+            }
+        })
+        .collect()
+}

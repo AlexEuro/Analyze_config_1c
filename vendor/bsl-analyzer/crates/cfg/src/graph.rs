@@ -1,0 +1,295 @@
+use crate::edge::CfgEdgeType;
+use crate::vertex::CfgVertex;
+use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::visit::{DfsPostOrder, EdgeRef, Reversed};
+use petgraph::Direction;
+
+#[derive(Debug, Clone)]
+pub struct ControlFlowGraph {
+    graph: DiGraph<CfgVertex, CfgEdgeType>,
+    entry_point: Option<NodeIndex>,
+    exit_point: NodeIndex,
+}
+
+impl PartialEq for ControlFlowGraph {
+    fn eq(&self, other: &Self) -> bool {
+        if self.entry_point != other.entry_point || self.exit_point != other.exit_point {
+            return false;
+        }
+
+        if self.graph.node_count() != other.graph.node_count()
+            || self.graph.edge_count() != other.graph.edge_count()
+        {
+            return false;
+        }
+
+        true
+    }
+}
+
+impl Eq for ControlFlowGraph {}
+
+impl ControlFlowGraph {
+    pub fn new() -> Self {
+        let mut graph = DiGraph::new();
+
+        let exit_point = graph.add_node(CfgVertex::Exit);
+
+        Self { graph, entry_point: None, exit_point }
+    }
+
+    pub fn add_vertex(&mut self, vertex: CfgVertex) -> NodeIndex {
+        self.graph.add_node(vertex)
+    }
+
+    pub fn add_edge(
+        &mut self,
+        source: NodeIndex,
+        target: NodeIndex,
+        edge_type: CfgEdgeType,
+    ) -> Result<(), String> {
+        if let Some(source_vertex) = self.graph.node_weight(source) {
+            self.validate_outgoing_edge(source_vertex, edge_type)?;
+        }
+
+        self.graph.add_edge(source, target, edge_type);
+        Ok(())
+    }
+
+    fn validate_outgoing_edge(
+        &self,
+        source_vertex: &CfgVertex,
+        edge_type: CfgEdgeType,
+    ) -> Result<(), String> {
+        match source_vertex {
+            CfgVertex::Conditional(_) if !edge_type.is_conditional_branch() => {
+                return Err(format!(
+                    "Conditional vertex can only have TRUE_BRANCH or FALSE_BRANCH edges, got {:?}",
+                    edge_type
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn set_entry_point(&mut self, entry: NodeIndex) {
+        self.entry_point = Some(entry);
+    }
+
+    pub fn entry_point(&self) -> Option<NodeIndex> {
+        self.entry_point
+    }
+
+    pub fn exit_point(&self) -> NodeIndex {
+        self.exit_point
+    }
+
+    pub fn vertex(&self, index: NodeIndex) -> Option<&CfgVertex> {
+        self.graph.node_weight(index)
+    }
+
+    pub fn vertex_exists(&self, index: NodeIndex) -> bool {
+        self.graph.node_weight(index).is_some()
+    }
+
+    pub(crate) fn vertex_mut(&mut self, index: NodeIndex) -> Option<&mut CfgVertex> {
+        self.graph.node_weight_mut(index)
+    }
+
+    pub fn outgoing_edges(
+        &self,
+        vertex: NodeIndex,
+    ) -> impl Iterator<Item = (NodeIndex, &CfgEdgeType)> {
+        self.graph
+            .edges_directed(vertex, Direction::Outgoing)
+            .map(|edge| (edge.target(), edge.weight()))
+    }
+
+    pub fn incoming_edges(
+        &self,
+        vertex: NodeIndex,
+    ) -> impl Iterator<Item = (NodeIndex, &CfgEdgeType)> {
+        self.graph
+            .edges_directed(vertex, Direction::Incoming)
+            .map(|edge| (edge.source(), edge.weight()))
+    }
+
+    pub fn contains_vertex(&self, vertex: NodeIndex) -> bool {
+        self.graph.node_weight(vertex).is_some()
+    }
+
+    pub fn remove_vertex(&mut self, vertex: NodeIndex) -> Option<CfgVertex> {
+        self.graph.remove_node(vertex)
+    }
+
+    pub fn vertex_count(&self) -> usize {
+        self.graph.node_count()
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.graph.edge_count()
+    }
+
+    pub fn graph(&self) -> &DiGraph<CfgVertex, CfgEdgeType> {
+        &self.graph
+    }
+
+    pub fn vertices(&self) -> impl Iterator<Item = (NodeIndex, &CfgVertex)> {
+        self.graph.node_indices().map(|idx| (idx, self.graph.node_weight(idx).unwrap()))
+    }
+
+    pub fn in_degree(&self, vertex: NodeIndex) -> usize {
+        self.graph.edges_directed(vertex, Direction::Incoming).count()
+    }
+
+    pub fn edge_presentation(&self, source: NodeIndex, target: NodeIndex) -> String {
+        let source_name = self.vertex(source).map(|v| v.type_name()).unwrap_or("?");
+        let target_name = self.vertex(target).map(|v| v.type_name()).unwrap_or("?");
+        format!("{}[{:?}] -> {}[{:?}]", source_name, source, target_name, target)
+    }
+
+    pub fn reverse_postorder(&self) -> Vec<NodeIndex> {
+        let entry = match self.entry_point {
+            Some(e) => e,
+            None => return vec![],
+        };
+
+        let mut postorder = Vec::with_capacity(self.vertex_count());
+        let mut dfs = DfsPostOrder::new(&self.graph, entry);
+
+        while let Some(node) = dfs.next(&self.graph) {
+            postorder.push(node);
+        }
+
+        postorder.reverse();
+        postorder
+    }
+
+    pub fn postorder_from_exit(&self) -> Vec<NodeIndex> {
+        let exit = self.exit_point;
+
+        let reversed = Reversed(&self.graph);
+        let mut postorder = Vec::with_capacity(self.vertex_count());
+        let mut dfs = DfsPostOrder::new(reversed, exit);
+
+        while let Some(node) = dfs.next(reversed) {
+            postorder.push(node);
+        }
+
+        postorder
+    }
+}
+
+impl Default for ControlFlowGraph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vertex::BasicBlockVertex;
+
+    #[test]
+    fn test_graph_creation() {
+        let cfg = ControlFlowGraph::new();
+        assert_eq!(cfg.vertex_count(), 1);
+        assert!(cfg.entry_point().is_none());
+        assert!(cfg.contains_vertex(cfg.exit_point()));
+    }
+
+    #[test]
+    fn test_add_vertex() {
+        let mut cfg = ControlFlowGraph::new();
+        let block = CfgVertex::BasicBlock(BasicBlockVertex::new());
+        let idx = cfg.add_vertex(block);
+
+        assert_eq!(cfg.vertex_count(), 2);
+        assert!(cfg.vertex(idx).is_some());
+    }
+
+    #[test]
+    fn test_add_edge() {
+        let mut cfg = ControlFlowGraph::new();
+        let block1 = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        let block2 = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+
+        assert!(cfg.add_edge(block1, block2, CfgEdgeType::Direct).is_ok());
+        assert_eq!(cfg.edge_count(), 1);
+    }
+
+    #[test]
+    fn test_set_entry_point() {
+        let mut cfg = ControlFlowGraph::new();
+        let entry = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        cfg.set_entry_point(entry);
+
+        assert_eq!(cfg.entry_point(), Some(entry));
+    }
+
+    #[test]
+    fn test_reverse_postorder() {
+        let mut cfg = ControlFlowGraph::new();
+        let b1 = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        let b2 = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        let b3 = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+
+        cfg.set_entry_point(b1);
+        cfg.add_edge(b1, b2, CfgEdgeType::Direct).unwrap();
+        cfg.add_edge(b2, b3, CfgEdgeType::Direct).unwrap();
+        cfg.add_edge(b3, cfg.exit_point(), CfgEdgeType::Direct).unwrap();
+
+        let rpo = cfg.reverse_postorder();
+
+        assert!(rpo.len() >= 4);
+        assert_eq!(rpo[0], b1);
+
+        let b1_pos = rpo.iter().position(|&n| n == b1).unwrap();
+        let b2_pos = rpo.iter().position(|&n| n == b2).unwrap();
+        let b3_pos = rpo.iter().position(|&n| n == b3).unwrap();
+        assert!(b1_pos < b2_pos);
+        assert!(b2_pos < b3_pos);
+    }
+
+    #[test]
+    fn test_postorder_from_exit() {
+        let mut cfg = ControlFlowGraph::new();
+        let b1 = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        let b2 = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+
+        cfg.set_entry_point(b1);
+        cfg.add_edge(b1, b2, CfgEdgeType::Direct).unwrap();
+        cfg.add_edge(b2, cfg.exit_point(), CfgEdgeType::Direct).unwrap();
+
+        let postorder = cfg.postorder_from_exit();
+
+        assert!(postorder.len() >= 3);
+        assert!(postorder.contains(&cfg.exit_point()));
+    }
+
+    #[test]
+    fn test_rpo_with_loop() {
+        let mut cfg = ControlFlowGraph::new();
+        let entry = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        let loop_header = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        let loop_body = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        let after_loop = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+
+        cfg.set_entry_point(entry);
+        cfg.add_edge(entry, loop_header, CfgEdgeType::Direct).unwrap();
+        cfg.add_edge(loop_header, loop_body, CfgEdgeType::TrueBranch).unwrap();
+        cfg.add_edge(loop_header, after_loop, CfgEdgeType::FalseBranch).unwrap();
+        cfg.add_edge(loop_body, loop_header, CfgEdgeType::Direct).unwrap();
+        cfg.add_edge(after_loop, cfg.exit_point(), CfgEdgeType::Direct).unwrap();
+
+        let rpo = cfg.reverse_postorder();
+
+        assert_eq!(rpo[0], entry);
+
+        let header_pos = rpo.iter().position(|&n| n == loop_header).unwrap();
+        let body_pos = rpo.iter().position(|&n| n == loop_body).unwrap();
+        assert!(header_pos < body_pos);
+    }
+}

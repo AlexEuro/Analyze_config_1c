@@ -1,0 +1,83 @@
+plugins {
+  id 'java'
+}
+
+group = 'com.lycurg'
+version = '1.0'
+
+repositories {
+  mavenCentral()
+}
+
+java {
+  sourceCompatibility = '17'
+  targetCompatibility = '17'
+}
+
+def os = org.gradle.internal.os.OperatingSystem.current()
+def javafxPlatform = os.isWindows() ? 'win' : os.isMacOsX() ? 'mac' : 'linux'
+def javafxVersion = '17.0.6'
+
+dependencies {
+  implementation 'com.zaxxer:HikariCP:5.1.0'
+  implementation "org.openjfx:javafx-base:${javafxVersion}:${javafxPlatform}"
+  implementation "org.openjfx:javafx-controls:${javafxVersion}:${javafxPlatform}"
+  implementation "org.openjfx:javafx-fxml:${javafxVersion}:${javafxPlatform}"
+  implementation "org.openjfx:javafx-graphics:${javafxVersion}:${javafxPlatform}"
+  implementation "org.openjfx:javafx-swing:${javafxVersion}:${javafxPlatform}"
+
+  implementation 'org.postgresql:postgresql:42.7.4'
+  implementation 'org.fxmisc.richtext:richtextfx:0.11.0'
+  implementation 'org.json:json:20230227'
+  implementation 'com.brunomnsilva:smartgraph:2.3.0'
+  implementation 'com.dlsc.formsfx:formsfx-core:11.6.0'
+  implementation 'org.apache.pdfbox:pdfbox:2.0.29'
+  implementation 'commons-logging:commons-logging:1.2'
+  implementation 'commons-io:commons-io:2.11.0'
+  implementation 'org.apache.commons:commons-exec:1.4.0'
+}
+
+tasks.named('compileJava') {
+  options.encoding = 'UTF-8'
+  options.compilerArgs += ['--add-exports', 'javafx.graphics/com.sun.javafx.sg.prism=ALL-UNNAMED']
+}
+
+jar {
+  archiveBaseName = 'metavision-headless'
+  manifest {
+    attributes 'Main-Class': 'com.lycurg.metavisionfor1c.AnalysisWebServer'
+  }
+  from {
+    configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }
+  }
+  duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+// ── Rust parser: встраиваем в JAR как classpath:/native/… для RustAnalysisEngine ──
+def rustExeName = System.getProperty('os.name', '').toLowerCase().contains('win')
+    ? 'metavision-parser.exe' : 'metavision-parser'
+
+if (file('metavision-parser/Cargo.toml').exists() && !project.hasProperty('skipRust')) {
+  tasks.register('cargoBuildHeadless', Exec) {
+    group = 'build'
+    description = 'Build metavision-parser (release) for embedding in headless JAR.'
+    workingDir 'metavision-parser'
+    commandLine 'cargo', 'build', '--release', '--features', 'full'
+  }
+}
+
+tasks.named('processResources') {
+  if (file('metavision-parser/Cargo.toml').exists() && !project.hasProperty('skipRust')) {
+    dependsOn 'cargoBuildHeadless'
+    from("metavision-parser/target/release") {
+      include rustExeName
+      into 'native'
+    }
+  } else if (file("metavision-parser/target/release/${rustExeName}").exists()) {
+    // Docker / CI: бинарник уже собран (например, отдельным stage) и передан в дерево
+    from("metavision-parser/target/release") {
+      include rustExeName
+      into 'native'
+    }
+  }
+}

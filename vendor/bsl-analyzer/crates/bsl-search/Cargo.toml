@@ -1,0 +1,39 @@
+[package]
+name = "bsl-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+code-chunk.workspace = true
+
+rusqlite.workspace = true
+postgres = "0.19"
+r2d2_postgres = "0.18"
+
+blake3 = "1.8"
+
+ureq = { version = "3.2", features = ["json"] }
+
+usearch = "2.24"
+
+serde.workspace = true
+serde_json.workspace = true
+
+tracing.workspace = true
+
+thiserror.workspace = true
+
+crossbeam-channel.workspace = true
+
+walkdir.workspace = true
+
+[dev-dependencies]
+expect-test.workspace = true
+project-model.workspace = true
+tempfile.workspace = true
+tracing-subscriber.workspace = true

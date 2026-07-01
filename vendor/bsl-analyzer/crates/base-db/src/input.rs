@@ -1,0 +1,204 @@
+use rustc_hash::FxHasher;
+use vfs::file_set::FileSet;
+use vfs::FileId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SourceRootId(pub u32);
+
+/// The source root holding `.bsl` files. BSL iterators (workspace symbols,
+/// directory removal, graph build) scan this root exclusively.
+pub const BSL_SOURCE_ROOT: SourceRootId = SourceRootId(0);
+
+/// The source root holding watched metadata XML. Kept separate from
+/// [`BSL_SOURCE_ROOT`] so the BSL iterators never see metadata files, while each
+/// XML still has a root through which `file_text`'s disk read resolves its path.
+pub const METADATA_SOURCE_ROOT: SourceRootId = SourceRootId(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRoot {
+    pub is_library: bool,
+
+    file_set: FileSet,
+}
+
+impl SourceRoot {
+    pub fn new_local(file_set: FileSet) -> Self {
+        SourceRoot { is_library: false, file_set }
+    }
+
+    pub fn new_library(file_set: FileSet) -> Self {
+        SourceRoot { is_library: true, file_set }
+    }
+
+    pub fn file_set(&self) -> &FileSet {
+        &self.file_set
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.file_set.iter()
+    }
+
+    pub fn durability(&self) -> salsa::Durability {
+        if self.is_library {
+            salsa::Durability::HIGH
+        } else {
+            salsa::Durability::LOW
+        }
+    }
+}
+
+#[salsa::input(debug)]
+pub struct FileTextInput {
+    pub text: String,
+}
+
+/// Content revision of a file: a 64-bit content hash with the byte length folded
+/// in. Used as the salsa invalidation key for `file_text_query` and as the
+/// verification token a disk re-read must match before its bytes may be returned
+/// (so an evicted+rederived text is sound). The model is probabilistic — a hash
+/// collision at the same length would alias two contents — which is acceptable
+/// for analysis caching but not a cryptographic guarantee.
+#[salsa::input(debug)]
+pub struct FileRevisionInput {
+    pub revision: u64,
+}
+
+/// Compute the [`FileRevisionInput`] value for some text. Folds the byte length
+/// into the hash so same-hash-different-length contents cannot alias.
+pub fn content_revision(text: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = FxHasher::default();
+    hasher.write_usize(text.len());
+    hasher.write(text.as_bytes());
+    hasher.finish()
+}
+
+#[salsa::input(debug)]
+pub struct SourceRootInput {
+    pub root: SourceRoot,
+}
+
+#[salsa::input(debug)]
+pub struct FileSourceRootInput {
+    pub source_root_id: SourceRootId,
+}
+
+#[salsa::interned(debug)]
+pub struct FileIdInput {
+    pub file_id: vfs::FileId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DiagnosticsConfigInput {
+    pub disabled: Vec<String>,
+
+    pub enabled: Vec<String>,
+
+    pub parameters: Vec<(String, String)>,
+
+    pub ordinary_app_support: bool,
+
+    pub dataflow_max_iterations: usize,
+
+    pub locale: crate::Locale,
+}
+
+impl DiagnosticsConfigInput {
+    pub fn from_raw(
+        disabled: impl IntoIterator<Item = String>,
+        enabled: impl IntoIterator<Item = String>,
+        parameters: impl IntoIterator<Item = (String, String)>,
+        ordinary_app_support: bool,
+        dataflow_max_iterations: usize,
+        locale: crate::Locale,
+    ) -> Self {
+        let mut disabled: Vec<String> = disabled.into_iter().collect();
+        disabled.sort();
+        disabled.dedup();
+
+        let mut enabled: Vec<String> = enabled.into_iter().collect();
+        enabled.sort();
+        enabled.dedup();
+
+        let mut parameters: Vec<(String, String)> = parameters.into_iter().collect();
+        parameters.sort_by(|a, b| a.0.cmp(&b.0));
+        parameters.dedup_by(|a, b| a.0 == b.0);
+
+        Self {
+            disabled,
+            enabled,
+            parameters,
+            ordinary_app_support,
+            dataflow_max_iterations,
+            locale,
+        }
+    }
+
+    pub fn is_disabled(&self, code: &str) -> bool {
+        self.disabled.binary_search_by(|c| c.as_str().cmp(code)).is_ok()
+    }
+
+    pub fn get_parameters(&self, code: &str) -> Option<&str> {
+        self.parameters
+            .binary_search_by(|(c, _)| c.as_str().cmp(code))
+            .ok()
+            .map(|idx| self.parameters[idx].1.as_str())
+    }
+}
+
+#[salsa::interned(debug)]
+pub struct DiagnosticsConfigId {
+    pub config: DiagnosticsConfigInput,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use vfs::VfsPath;
+
+    #[test]
+    fn test_source_root_local() {
+        let mut file_set = FileSet::new();
+        file_set.insert(FileId(0), VfsPath::from(PathBuf::from("/test.bsl")));
+
+        let root = SourceRoot::new_local(file_set);
+        assert!(!root.is_library);
+        assert_eq!(root.file_set().len(), 1);
+    }
+
+    #[test]
+    fn test_source_root_library() {
+        let mut file_set = FileSet::new();
+        file_set.insert(FileId(0), VfsPath::from(PathBuf::from("/lib.bsl")));
+
+        let root = SourceRoot::new_library(file_set);
+        assert!(root.is_library);
+        assert_eq!(root.file_set().len(), 1);
+    }
+
+    #[test]
+    fn test_source_root_iter() {
+        let mut file_set = FileSet::new();
+        let id1 = FileId(0);
+        let id2 = FileId(1);
+        file_set.insert(id1, VfsPath::from(PathBuf::from("/test1.bsl")));
+        file_set.insert(id2, VfsPath::from(PathBuf::from("/test2.bsl")));
+
+        let root = SourceRoot::new_local(file_set);
+        let ids: Vec<_> = root.iter().collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&id1));
+        assert!(ids.contains(&id2));
+    }
+
+    #[test]
+    fn test_source_root_id_eq() {
+        let id1 = SourceRootId(0);
+        let id2 = SourceRootId(0);
+        let id3 = SourceRootId(1);
+
+        assert_eq!(id1, id2);
+        assert_ne!(id1, id3);
+    }
+}

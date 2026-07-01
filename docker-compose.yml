@@ -1,0 +1,107 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    entrypoint: [""]
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    command: ["sh", "-c", "ollama pull ${OLLAMA_MODEL:-qwen3:0.6b}"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  falkordb:
+    image: falkordb/falkordb:latest
+    environment:
+      ENCRYPTION_KEY: ${FALKORDB_ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+    ports:
+      - "6379:6379"
+      - "3004:3000"
+    volumes:
+      - falkordb:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  metavision:
+    build:
+      context: .
+      target: metavision
+    ports:
+      - "8080:8080"
+    environment:
+      METAVISION_DB_URL: ${METAVISION_DB_URL:?METAVISION_DB_URL is required}
+      METAVISION_DB_USER: ${METAVISION_DB_USER:-}
+      METAVISION_DB_PASSWORD: ${METAVISION_DB_PASSWORD:-}
+      METAVISION_PARSER_DB_URL: ${METAVISION_PARSER_DB_URL:?METAVISION_PARSER_DB_URL is required}
+      METAVISION_ALLOWED_ORIGIN: ${METAVISION_ALLOWED_ORIGIN:-http://localhost:3003}
+      METAVISION_API_TOKEN: ${METAVISION_API_TOKEN:-disabled}
+      FALKORDB_URL: ${FALKORDB_URL:-redis://falkordb:6379}
+      FALKORDB_GRAPH: ${FALKORDB_GRAPH:-metavision}
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:0.6b}
+      # Общая папка выгрузок: каждая подпапка внутри /exports — отдельный проект (база).
+      # Имя подпапки используется как префикс (slug) и как отображаемое имя проекта.
+      METAVISION_PROJECTS_DIR: ${METAVISION_PROJECTS_DIR:-/exports}
+      METAVISION_ALLOWED_SOURCE_BASE: ${METAVISION_ALLOWED_SOURCE_BASE:-/exports,/config}
+    volumes:
+      # Общая папка выгрузок 1С (подпапки = проекты). Переопределяется через METAVISION_EXPORTS_DIR.
+      - ${METAVISION_EXPORTS_DIR:-F:/выгрузки 1с}:/exports:ro
+      - ./out:/out
+    depends_on:
+      falkordb:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        METAVISION_BACKEND: http://metavision:8080
+    environment:
+      METAVISION_BACKEND: http://metavision:8080
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:0.6b}
+    ports:
+      - "3003:3000"
+    depends_on:
+      - metavision
+
+  metavision-mcp:
+    build:
+      context: .
+      target: metavision-mcp
+    environment:
+      METAVISION_PARSER_DB_URL: ${METAVISION_PARSER_DB_URL:?METAVISION_PARSER_DB_URL is required}
+      METAVISION_PROJECTS_DIR: ${METAVISION_PROJECTS_DIR:-/exports}
+      METAVISION_SOURCE_DIR: ${METAVISION_SOURCE_DIR:-}
+      METAVISION_MCP_HTTP_PORT: 8090
+      METAVISION_MCP_HTTP_ONLY: "1"
+      BSL_ANALYZER_CONFIG: /config/bsl-analyzer.metavision.toml
+      FALKORDB_URL: ${FALKORDB_URL:-redis://falkordb:6379}
+      FALKORDB_GRAPH: ${FALKORDB_GRAPH:-metavision}
+      OLLAMA_BASE_URL: http://ollama:11434
+      EMBEDDING_URL: ${EMBEDDING_URL:-http://ollama:11434}
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://ollama:11434}
+    ports:
+      - "8091:8090"
+    volumes:
+      - ${METAVISION_EXPORTS_DIR:-F:/выгрузки 1с}:/exports:ro
+      - ./config/bsl-analyzer.metavision.toml:/config/bsl-analyzer.metavision.toml:ro
+    depends_on:
+      - metavision
+      - falkordb
+
+volumes:
+  ollama:
+  falkordb:
